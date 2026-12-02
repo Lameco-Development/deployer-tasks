@@ -976,7 +976,11 @@ task('lameco:remove_stub_release', function (): void {
 
 desc('Warn when Formie uploads are still stored in the webroot');
 task('lameco:warn_webroot_formie_uploads', function (): void {
-    if (usesWebrootFormieUploads() && composerHasPackage('verbb/formie')) {
+    if (
+        get('lameco_project_type') === 'craftcms'
+        && usesWebrootFormieUploads()
+        && composerHasPackage('verbb/formie')
+    ) {
         warning('Formie-uploads staan nog in de webroot; zie het ontwerp "Formie-uploads uit de webroot".');
     }
 })->once();

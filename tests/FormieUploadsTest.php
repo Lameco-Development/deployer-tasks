@@ -8,7 +8,6 @@ use Deployer\Deployer;
 use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\Console\Application;
-
 use function Deployer\get;
 use function Deployer\set;
 use function Deployer\usesWebrootFormieUploads;

@@ -528,7 +528,9 @@ function targetProblem(string $target, string $hostBranch): ?string
  * Whether the project config still stores Formie uploads in the webroot.
  *
  * A text match is enough here: deployer-tasks has no YAML parser as a dependency, and the filesystem path is
- * written literally as `@webroot/formie-uploads` in project config.
+ * written literally as `@webroot/formie-uploads` in project config. Only that literal string is recognised: a
+ * path set through an environment variable, or a `@webroot` filesystem with `formie-uploads` as its subpath, is
+ * not, and then the project loses the shared `web/formie-uploads` directory.
  *
  * @param string $projectConfigPath Path to the Craft project config, relative to the project root by default.
  */
