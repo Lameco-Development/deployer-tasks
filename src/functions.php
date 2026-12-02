@@ -523,3 +523,22 @@ function targetProblem(string $target, string $hostBranch): ?string
         $hostBranch,
     );
 }
+
+/**
+ * Whether the project config still stores Formie uploads in the webroot.
+ *
+ * A text match is enough here: deployer-tasks has no YAML parser as a dependency, and the filesystem path is
+ * written literally as `@webroot/formie-uploads` in project config.
+ *
+ * @param string $projectConfigPath Path to the Craft project config, relative to the project root by default.
+ */
+function usesWebrootFormieUploads(string $projectConfigPath = 'config/project/project.yaml'): bool
+{
+    if (! is_file($projectConfigPath)) {
+        return false;
+    }
+
+    $projectConfig = file_get_contents($projectConfigPath);
+
+    return $projectConfig !== false && str_contains($projectConfig, '@webroot/formie-uploads');
+}
