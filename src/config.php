@@ -22,7 +22,11 @@ set('shared_dirs', function () use ($sharedDirs) {
         $dirs[] = '{{lameco_public_dir}}/uploads';
     }
     if ($projectType === 'craftcms') {
-        $dirs[] = '{{lameco_public_dir}}/formie-uploads';
+        // Only while the project still stores Formie uploads in the webroot. Once its filesystem points at
+        // @storage/formie-uploads, sharing web/formie-uploads would keep the old public directory alive.
+        if (usesWebrootFormieUploads()) {
+            $dirs[] = '{{lameco_public_dir}}/formie-uploads';
+        }
         $dirs[] = 'translations';
     }
     return array_unique($dirs);
