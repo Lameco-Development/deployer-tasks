@@ -1,5 +1,14 @@
 # Changelog
 
+## [2.5.2](https://github.com/Lameco-Development/deployer-tasks/compare/2.5.1...2.5.2) (2026-12-02)
+
+
+### Bug Fixes
+
+* deel web/formie-uploads alleen zolang de project config ernaar verwijst ([a661e58](https://github.com/Lameco-Development/deployer-tasks/commit/a661e5869ad923bec38dc7ee49ea3d5fd3dbbbf4))
+* deel web/formie-uploads alleen zolang de project config ernaar verwijst ([4933d39](https://github.com/Lameco-Development/deployer-tasks/commit/4933d3977964c000e4456fa4af0e4876f9ef5dc2))
+* waarschuw voor formie-uploads in de webroot alleen bij Craft-projecten ([40bde43](https://github.com/Lameco-Development/deployer-tasks/commit/40bde432ccf1e7233192c41c7be61d79fda06065))
+
 ## [2.5.1](https://github.com/Lameco-Development/deployer-tasks/compare/2.5.0...2.5.1) (2026-11-18)
 
 
