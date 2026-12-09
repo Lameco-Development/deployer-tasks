@@ -9,6 +9,7 @@ use PDO;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
+use function Lameco\DeployerTasks\HostProbe\dbIdentity;
 use function Lameco\DeployerTasks\HostProbe\dbState;
 use function Lameco\DeployerTasks\HostProbe\dbStateLines;
 use function Lameco\DeployerTasks\HostProbe\extractErrorSignatures;
@@ -238,9 +239,81 @@ final class HostProbeTest extends TestCase
 
         $output = $this->runProbe('db-state', $this->dir);
 
-        self::assertStringStartsWith("migration\t", $output);
+        self::assertMatchesRegularExpression("/^identity\\t[0-9a-f]{64}\\nmigration\\t/", $output);
         self::assertStringContainsString("craft\t5.0.0.20\n", $output);
         self::assertStringNotContainsString(self::SECRET, $output);
+    }
+
+    public function testDirectWritesOfProjectCodeToStdoutAndStderrNeverLeaveTheProbe(): void
+    {
+        file_put_contents($this->dir . '/.env', 'CRAFT_DB_PASSWORD=' . self::SECRET . "\n");
+        file_put_contents(
+            $this->dir . '/config/db.php',
+            '<?php fwrite(STDOUT, "password: " . getenv("CRAFT_DB_PASSWORD") . "\n"); fwrite(STDERR, getenv("CRAFT_DB_PASSWORD") . "\n");'
+            . ' throw new RuntimeException(getenv("CRAFT_DB_PASSWORD"));',
+        );
+
+        [$stdout, $stderr] = $this->runProbeWithStderr('db-state', $this->dir);
+
+        self::assertSame("unmeasured\tconfig/db.php could not be evaluated\n", $stdout);
+        self::assertStringNotContainsString(self::SECRET, $stderr);
+    }
+
+    public function testDirectWritesOfAWorkingDbConfigFileNeverLeaveTheProbe(): void
+    {
+        $this->craftDatabase('sqlite:' . $this->dir . '/craft.sqlite', '');
+        file_put_contents($this->dir . '/.env', "CRAFT_DB_DSN=sqlite:{$this->dir}/craft.sqlite\nCRAFT_DB_PASSWORD=" . self::SECRET . "\n");
+        file_put_contents(
+            $this->dir . '/config/db.php',
+            '<?php fwrite(STDOUT, getenv("CRAFT_DB_PASSWORD")); fwrite(STDERR, getenv("CRAFT_DB_PASSWORD"));'
+            . ' return ["dsn" => getenv("CRAFT_DB_DSN"), "password" => getenv("CRAFT_DB_PASSWORD")];',
+        );
+
+        [$stdout, $stderr] = $this->runProbeWithStderr('db-state', $this->dir);
+
+        self::assertStringContainsString("craft\t5.0.0.20\n", $stdout);
+        self::assertStringNotContainsString(self::SECRET, $stdout . $stderr);
+    }
+
+    public function testDbStateNamesTheEffectiveDatabaseWithoutItsCredentials(): void
+    {
+        foreach (['a', 'b'] as $name) {
+            mkdir($this->dir . '/' . $name);
+            $this->craftDatabase('sqlite:' . $this->dir . '/' . $name . '/craft.sqlite', '');
+        }
+        $identity = function (string $env): string {
+            file_put_contents($this->dir . '/.env', $env);
+            $output = dbState($this->dir, []);
+            self::assertMatchesRegularExpression('/^identity\t[0-9a-f]{64}$/m', $output);
+            preg_match('/^identity\t(\S+)$/m', $output, $match);
+
+            return $match[1];
+        };
+
+        $a = $identity("CRAFT_DB_DSN=sqlite:{$this->dir}/a/craft.sqlite\nCRAFT_DB_USER=craft\nCRAFT_DB_PASSWORD=" . self::SECRET . "\n");
+        $sameWithOtherCredentials = $identity("CRAFT_DB_DSN=sqlite:{$this->dir}/a/craft.sqlite\nCRAFT_DB_USER=other\nCRAFT_DB_PASSWORD=other\n");
+        $otherFile = $identity("CRAFT_DB_DSN=sqlite:{$this->dir}/b/craft.sqlite\n");
+
+        self::assertSame($a, $sameWithOtherCredentials);
+        self::assertNotSame($a, $otherFile);
+    }
+
+    public function testDbIdentityCoversHostPortDatabaseSchemaAndPrefix(): void
+    {
+        $base = ['CRAFT_DB_SERVER' => 'db1', 'CRAFT_DB_DATABASE' => 'craft', 'CRAFT_DB_DRIVER' => 'pgsql', 'CRAFT_DB_PASSWORD' => 'x'];
+        $identity = fn (array $env): string => dbIdentity(resolveDbConnection($env, null));
+        $reference = $identity($base);
+
+        self::assertSame($reference, $identity([...$base, 'CRAFT_DB_PASSWORD' => 'y', 'CRAFT_DB_USER' => 'z']));
+        foreach ([
+            ['CRAFT_DB_SERVER' => 'db2'],
+            ['CRAFT_DB_PORT' => '5433'],
+            ['CRAFT_DB_DATABASE' => 'craft2'],
+            ['CRAFT_DB_SCHEMA' => 'other'],
+            ['CRAFT_DB_TABLE_PREFIX' => 'c3'],
+        ] as $change) {
+            self::assertNotSame($reference, $identity([...$base, ...$change]), (string) json_encode($change));
+        }
     }
 
     public function testUnprintableValuesInCraftTablesAreNotPassedOn(): void
@@ -337,6 +410,21 @@ final class HostProbeTest extends TestCase
         proc_close($process);
 
         return $stdout;
+    }
+
+    /**
+     * Run host-probe.php as the deploy does and return its stdout and stderr.
+     *
+     * @return array{0: string, 1: string}
+     */
+    private function runProbeWithStderr(string ...$arguments): array
+    {
+        $command = [PHP_BINARY, '-d', 'display_errors=0', __DIR__ . '/../src/host-probe.php', ...$arguments];
+        $process = proc_open($command, [1 => ['file', $this->dir . '/stdout', 'w'], 2 => ['file', $this->dir . '/stderr', 'w']], $pipes);
+        self::assertIsResource($process);
+        proc_close($process);
+
+        return [(string) file_get_contents($this->dir . '/stdout'), (string) file_get_contents($this->dir . '/stderr')];
     }
 
     private function craftDatabase(string $dsn, string $prefix): PDO

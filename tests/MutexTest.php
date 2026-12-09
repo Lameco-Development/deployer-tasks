@@ -51,4 +51,34 @@ final class MutexTest extends TestCase
         self::assertSame(0, $status);
         self::assertSame(['ran'], $output);
     }
+
+    public function testConcurrentTakeoversOfOneStaleMutexLeaveExactlyOneOwner(): void
+    {
+        mkdir($this->dir . '/journal.lock');
+        touch($this->dir . '/journal.lock', time() - 600);
+        $log = escapeshellarg($this->dir . '/log');
+        $command = mutexCommand(
+            escapeshellarg($this->dir . '/journal.lock'),
+            'echo start >> ' . $log . '; sleep 0.3; echo end >> ' . $log,
+        );
+
+        $processes = [];
+        for ($i = 0; $i < 8; $i++) {
+            $processes[] = proc_open(['bash', '-c', $command], [], $pipes);
+        }
+        foreach ($processes as $process) {
+            self::assertSame(0, proc_close($process));
+        }
+
+        self::assertSame(str_repeat("start\nend\n", 8), file_get_contents($this->dir . '/log'));
+    }
+
+    public function testARunReleasesOnlyAMutexItStillOwns(): void
+    {
+        // The run's mutex was taken over (it ran longer than five minutes); the new owner keeps it.
+        exec('bash -c ' . escapeshellarg(mutexCommand(escapeshellarg($this->dir . '/journal.lock'), 'echo other > "$l/owner"')), $output, $status);
+
+        self::assertSame(0, $status);
+        self::assertSame("other\n", (string) @file_get_contents($this->dir . '/journal.lock/owner'));
+    }
 }

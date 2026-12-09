@@ -20,6 +20,7 @@ final class HealthJournalTest extends TestCase
         'craft' => '5.0.0.20',
         'plugins' => ['formie' => '2.1.0'],
         'project_config' => 'abc',
+        'identity' => 'db-a',
     ];
 
     public function testDeployWithEqualDbStateAndOnlyAllowedTasksHasNoWrite(): void
@@ -162,6 +163,7 @@ final class HealthJournalTest extends TestCase
     public function testDbStateParsesMariadbBatchOutput(): void
     {
         $output = implode("\n", [
+            "identity\t" . str_repeat('a', 64),
             "migration\tcraft\t300\tm241001_000000_x",
             "migration\tplugin:formie\t12\tm240101_000000_f",
             "craft\t5.0.0.20",
@@ -180,7 +182,31 @@ final class HealthJournalTest extends TestCase
             'plugins' => ['formie' => '2.1.0', 'seomatic' => '3.0.12'],
             'project_config' => 'abc',
             'content' => ['count' => 120, 'max_id' => 400, 'updated' => '2026-12-09 10:00:00'],
+            'identity' => str_repeat('a', 64),
         ], parseDbState($output));
+    }
+
+    public function testADeployThatSwitchesTheDatabaseIsAWriteEvenWithEqualMeasurements(): void
+    {
+        $after = self::DB_STATE;
+        $after['identity'] = 'db-b';
+
+        $entry = $this->foldOne($this->deployEvents('7', dbAfter: $after));
+
+        self::assertSame('yes', $entry['write']);
+        self::assertStringContainsString('connection', implode(' ', $entry['write_reasons']));
+    }
+
+    public function testAHealthVerdictMarksOnlyItsOwnRelease(): void
+    {
+        $entries = foldJournal([
+            ...$this->deployEvents('6'),
+            ...$this->deployEvents('7', previous: '6'),
+            ['event' => 'deploy_healthy', 'release' => '6', 'at' => 't'],
+        ]);
+
+        self::assertTrue($entries[0]['healthy']);
+        self::assertFalse($entries[1]['healthy']);
     }
 
     public function testEmptyElementsTableStillYieldsAContentWatermark(): void

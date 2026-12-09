@@ -608,7 +608,10 @@ function unknownDeployTasks(array $taskNames, array $allowed): array
  * `content` is a watermark over all elements; dbStateDifferences() leaves it out (editors keep working during a
  * deploy), rollbackDecision() uses it for writes since publication.
  *
- * @return array{migrations: array<string, array{count: int, last: string}>, craft: string, plugins: array<string, string>, project_config: ?string, content: ?array{count: int, max_id: ?int, updated: ?string}}|null
+ * `identity` is a hash of the connection (driver, host, port, socket, database, schema, table prefix; never the
+ * credentials): equal states of two different databases say nothing about each other.
+ *
+ * @return array{migrations: array<string, array{count: int, last: string}>, craft: string, plugins: array<string, string>, project_config: ?string, content: ?array{count: int, max_id: ?int, updated: ?string}, identity: ?string}|null
  *         Null when the output holds no Craft schemaVersion, so the state is unknown.
  */
 function parseDbState(string $output): ?array
@@ -623,6 +626,7 @@ function parseDbState(string $output): ?array
         'plugins' => [],
         'project_config' => null,
         'content' => null,
+        'identity' => null,
     ];
 
     // Only line breaks: the content line of an empty elements table ends in two empty columns (`content\t0\t\t`).
@@ -643,6 +647,11 @@ function parseDbState(string $output): ?array
             case 'plugin':
                 if (count($columns) === 3) {
                     $state['plugins'][$columns[1]] = $columns[2];
+                }
+                break;
+            case 'identity':
+                if (count($columns) === 2 && preg_match('/^[0-9a-f]{64}$/', $columns[1])) {
+                    $state['identity'] = $columns[1];
                 }
                 break;
             case 'projectconfig':
@@ -686,6 +695,14 @@ function dbProbeFailure(string $output): ?string
 function dbStateDifferences(array $before, array $after): array
 {
     $differences = [];
+
+    // A missing identity (a measurement from before it was recorded) is a difference as well: without it, two
+    // equal states may be of two different databases.
+    if (! isset($before['identity'], $after['identity'])) {
+        $differences[] = 'DB identity was not measured';
+    } elseif ($before['identity'] !== $after['identity']) {
+        $differences[] = 'the database connection changed (another database, schema or table prefix)';
+    }
 
     $tracks = array_unique([...array_keys($before['migrations'] ?? []), ...array_keys($after['migrations'] ?? [])]);
     sort($tracks);
@@ -741,6 +758,7 @@ function foldJournal(array $events): array
                 ...$entry,
                 'db_after' => null,
                 'published' => false,
+                'healthy' => false,
                 'status' => 'started',
             ];
             $entries[] = $entry;
@@ -770,6 +788,7 @@ function foldJournal(array $events): array
                 'db_before' => null,
                 'db_after' => null,
                 'published' => true,
+                'healthy' => false,
                 'status' => 'published',
             ];
             $deployIndex[$release] = count($entries) - 1;
@@ -788,6 +807,7 @@ function foldJournal(array $events): array
             'deploy_published' => $entries[$index]['published'] = true,
             'deploy_finished' => $entries[$index]['status'] = 'succeeded',
             'deploy_failed' => $entries[$index]['status'] = 'failed',
+            'deploy_healthy' => $entries[$index]['healthy'] = true,
             default => null,
         };
         if ($type === 'deploy_published' && $entries[$index]['status'] === 'started') {
@@ -931,6 +951,11 @@ function rollbackDecision(
     if (empty($entries[$targetIndex]['published']) || ! empty($entries[$targetIndex]['unbound'])) {
         return $refuse('Release ' . $target . ' was never journaled as published, so it is not known to have run.');
     }
+    // The workflow records a passing health check per release with lameco:journal:healthy. Until it does, no
+    // release is known to be healthy and every rollback is refused.
+    if (empty($entries[$targetIndex]['healthy'])) {
+        return $refuse('Release ' . $target . ' was never journaled as healthy (lameco:journal:healthy), so it is not known to be a healthy release.');
+    }
 
     $targetDb = $entries[$targetIndex]['db_after'] ?? null;
     $badStart = $bad['db_before'] ?? null;
@@ -962,8 +987,9 @@ function rollbackDecision(
         }
     }
 
-    // A release created between the two that the journal has no attempt for came from a run it never saw (journal
-    // off, snapshot failed, `--start-from`): that run may have migrated.
+    // A release created after the target that the journal has no attempt for came from a run it never saw (journal
+    // off, snapshot failed, `--start-from`): that run may have migrated, also when it started after the bad release
+    // and stopped before its switch.
     $journaled = [];
     foreach ($entries as $entry) {
         if ($entry['type'] === 'deploy') {
@@ -976,16 +1002,14 @@ function rollbackDecision(
             continue;
         }
         $afterTarget = compareReleases($release, $target, $releasesLogged);
-        $beforeBad = compareReleases($release, $rollbackFrom, $releasesLogged);
-        if ($afterTarget === null || $beforeBad === null) {
-            return $refuse(sprintf('Release %s is not in the journal and cannot be ordered against releases %s and %s.', $release, $target, $rollbackFrom));
+        if ($afterTarget === null) {
+            return $refuse(sprintf('The journal has no attempt for release %s, and its order against release %s is unknown.', $release, $target));
         }
-        if ($afterTarget > 0 && $beforeBad < 0) {
+        if ($afterTarget > 0) {
             return $refuse(sprintf(
-                'The journal has no deploy attempt for release %s, between %s and %s; it may have written to the database.',
+                'The journal has no deploy attempt for release %s, created after %s; it may have written to the database.',
                 $release,
                 $target,
-                $rollbackFrom,
             ));
         }
     }
@@ -1013,15 +1037,16 @@ function rollbackDecision(
 }
 
 /**
- * Order of two releases: by number when both names are numbers (Deployer's default release_name), otherwise by
- * their place in the releases log. Null when they cannot be ordered.
+ * Order of two releases: by their place in the releases log when there is one (a project's own release_name may
+ * be numeric and still not ascend), by number only without a log. Null when they cannot be ordered, also when the
+ * log exists but lacks one of them.
  *
  * @param list<string> $releasesLogged
  */
 function compareReleases(string $a, string $b, array $releasesLogged): ?int
 {
-    if (ctype_digit($a) && ctype_digit($b)) {
-        return (int) $a <=> (int) $b;
+    if ($releasesLogged === []) {
+        return ctype_digit($a) && ctype_digit($b) ? (int) $a <=> (int) $b : null;
     }
     $positionA = array_search($a, $releasesLogged, true);
     $positionB = array_search($b, $releasesLogged, true);
@@ -1060,10 +1085,10 @@ function deployTaskNames(): array
 function appendJournal(array $event): void
 {
     $line = json_encode($event, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR) . "\n";
-    run('mkdir -p {{deploy_path}}/.dep && ' . mutexCommand(
+    run('mkdir -p {{deploy_path}}/.dep && { ' . mutexCommand(
         '{{deploy_path}}/.dep/journal.lock',
         'printf %s ' . escapeshellarg(base64_encode($line)) . ' | base64 -d >> {{deploy_path}}/.dep/journal',
-    ));
+    ) . '; }');
 }
 
 /**
@@ -1071,10 +1096,10 @@ function appendJournal(array $event): void
  */
 function rotateJournal(): void
 {
-    run('mkdir -p {{deploy_path}}/.dep && ' . mutexCommand(
+    run('mkdir -p {{deploy_path}}/.dep && { ' . mutexCommand(
         '{{deploy_path}}/.dep/journal.lock',
         'cd {{deploy_path}}/.dep && if [ -f journal ] && [ "$(wc -l < journal)" -gt 2000 ]; then tail -n 1000 journal > journal.tmp && mv journal.tmp journal; fi',
-    ));
+    ) . '; }');
 }
 
 /**
@@ -1255,24 +1280,38 @@ function holdRefusal(): ?string
 
 /**
  * A shell command that runs $command while holding the mkdir mutex $lockDir (a shell word), and releases it when
- * the command ends. Gives up with exit code 75 after 30 seconds; a mutex older than five minutes is left over from
- * a killed run and is taken over.
+ * the command ends, if it still owns it. Gives up with exit code 75 after 30 seconds; a mutex older than five
+ * minutes is left over from a killed run and is taken over.
  */
 function mutexCommand(string $lockDir, string $command): string
 {
-    return acquireMutexCommand($lockDir) . 'trap \'rm -rf "$l"\' EXIT; ' . $command;
+    return acquireMutexCommand($lockDir, bin2hex(random_bytes(8)))
+        . 'trap \'if [ "$(cat "$l/owner" 2>/dev/null)" = "$t" ]; then rm -rf "$l"; fi\' EXIT; ' . $command;
 }
 
 /**
- * The first half of mutexCommand(): takes the mutex and leaves it taken, with `$l` set to its path.
+ * The first half of mutexCommand(): takes the mutex and leaves it taken, with `$l` set to its path and `$t` to
+ * $token, which it writes to `$l/owner`.
+ *
+ * Taking over a stale mutex happens under a second mutex (`$l.takeover`), which re-checks the age before removing
+ * it: two runs that both saw the same stale mutex would otherwise both remove it, the second one removing the
+ * fresh mutex of the first. After the removal every run competes on mkdir again, so exactly one gets it. A takeover
+ * guard older than five minutes is left by a run killed during its takeover and is removed.
  */
-function acquireMutexCommand(string $lockDir): string
+function acquireMutexCommand(string $lockDir, string $token): string
 {
-    return 'l=' . $lockDir . '; i=0; '
+    $stale = '[ -n "$(find "$1" -maxdepth 0 -mmin +5 2>/dev/null)" ]';
+
+    return 'l=' . $lockDir . '; t=' . escapeshellarg($token) . '; i=0; '
+        . 'lameco_stale() { ' . $stale . '; }; '
         . 'while ! mkdir "$l" 2>/dev/null; do '
-        . 'if [ -n "$(find "$l" -maxdepth 0 -mmin +5 2>/dev/null)" ]; then rm -rf "$l"; continue; fi; '
+        . 'if lameco_stale "$l"; then '
+        . 'if mkdir "$l.takeover" 2>/dev/null; then '
+        . 'if lameco_stale "$l"; then rm -rf "$l"; fi; rmdir "$l.takeover"; continue; '
+        . 'elif lameco_stale "$l.takeover"; then rmdir "$l.takeover" 2>/dev/null; fi; '
+        . 'fi; '
         . 'i=$((i+1)); if [ "$i" -gt 30 ]; then echo "$l is held by another run." >&2; exit 75; fi; sleep 1; '
-        . 'done; ';
+        . 'done; echo "$t" > "$l/owner"; ';
 }
 
 /**
@@ -1290,7 +1329,7 @@ function holdLockPath(): string
  */
 function holdMutation(string $command): string
 {
-    return 'd={{deploy_path}}/shared/.dep; mkdir -p "$d"; ' . mutexCommand(holdLockPath(), $command);
+    return 'd={{deploy_path}}/shared/.dep; mkdir -p "$d" && { ' . mutexCommand(holdLockPath(), $command) . '; }';
 }
 
 /**

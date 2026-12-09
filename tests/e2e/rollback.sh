@@ -188,6 +188,9 @@ rm -f "$host/.dep/deploy.lock"
 # --- A write-free rollback, under hold.
 check "the hold is set" pass "Production hold set" "$dep" lameco:hold:set production -o hold_reason="release 2 broke {{deploy_path}}"
 assert "the hold mutex is released" ! -d "$host/shared/.dep/production-hold.lock"
+check "rollback onto a release without a health verdict is refused" stop "never journaled as healthy" "$dep" lameco:rollback production -o rollback_from=2
+check "a health verdict for a release that does not exist fails" stop "does not exist" "$dep" lameco:journal:healthy production -o release=99
+check "the workflow journals release 1 as healthy" pass "Release 1 journaled as healthy" "$dep" lameco:journal:healthy production -o release=1
 rm -f "$tmp/project-cron-hook"
 check "rollback of a write-free deploy succeeds under hold" pass "Rolled back to release 1" "$dep" lameco:rollback production -o rollback_from=2 -vvv
 assert "current points at release 1" "$(current)" = 1
@@ -204,6 +207,7 @@ check "a second rollback is refused" stop "refused" "$dep" lameco:rollback produ
 # --- Writes.
 touch "$tmp/migrate-writes"
 check "release 3 deploys with a migration" pass "successfully deployed" "$dep" deploy production
+check "release 3 is journaled as healthy" pass "journaled as healthy" "$dep" lameco:journal:healthy production -o release=3
 refresh
 assert "release 3 is a write" "$(last_field write)" = yes
 check "rollback after a write is refused" stop "database write work" "$dep" lameco:rollback production -o rollback_from=3
@@ -276,6 +280,7 @@ check "the overlap hold is cleared" pass "Production hold cleared" "$dep" lameco
 # --- Rollback target marked bad, and a failing step after the switch.
 check "a release deploys" pass "successfully deployed" "$dep" deploy production
 target="$(current)"
+check "it is journaled as healthy" pass "journaled as healthy" "$dep" lameco:journal:healthy production -o release="$target"
 check "the next release deploys" pass "successfully deployed" "$dep" deploy production
 bad="$(current)"
 touch "$host/releases/$target/BAD_RELEASE"
@@ -303,11 +308,24 @@ check "rollback of a security release is refused" stop "security fix" "$dep" lam
 check "a route-W release with a security fix stays held" stop "Production hold is set" "$dep" deploy production -o security_boundary=1
 check "an overridden route-W security release passes" pass "successfully deployed" "$dep" deploy production -o override_hold=1 -o security_boundary=1
 boundary="$(current)"
+check "the security release is journaled as healthy" pass "journaled as healthy" "$dep" lameco:journal:healthy production -o release="$boundary"
 refresh
 assert "it is journaled as a security boundary" "$(last_field security)" = true
 check "the hold is cleared" pass "Production hold cleared" "$dep" lameco:hold:clear production
 check "a normal release deploys" pass "successfully deployed" "$dep" deploy production
 check "rollback onto the security release itself succeeds" pass "Rolled back to release $boundary" "$dep" lameco:rollback production -o rollback_from="$(current)"
+
+# --- A release that switches to another database whose Craft tables measure the same.
+check "a healthy release deploys" pass "successfully deployed" "$dep" deploy production
+same_target="$(current)"
+check "it is journaled as healthy too" pass "journaled as healthy" "$dep" lameco:journal:healthy production -o release="$same_target"
+cp "$db" "$tmp/other.sqlite"
+printf 'CRAFT_DB_DSN=sqlite:%s\nCRAFT_DB_USER=craft\nCRAFT_DB_PASSWORD=%s\n' "$tmp/other.sqlite" "$secret" > "$host/shared/.env"
+check "a release on another database with equal measurements deploys" pass "successfully deployed" "$dep" deploy production
+# The shared .env changed between the deploys, so this deploy measured the other database before and after; the
+# switch shows between what the target left behind and what this deploy started on.
+check "rollback after switching the database is refused" stop "database connection changed" "$dep" lameco:rollback production -o rollback_from="$(current)"
+printf '%s' "$good_env" > "$host/shared/.env"
 
 # --- An unreachable database and the recipe's craft:gc.
 printf 'CRAFT_DB_DSN="mysql:host=127.0.0.1;port=1;dbname=craft"\nCRAFT_DB_USER=craft\nCRAFT_DB_PASSWORD=%s\n' "$secret" > "$host/shared/.env"
@@ -319,9 +337,9 @@ check "a deploy with the recipe's craft:gc succeeds" pass "successfully deployed
 refresh
 assert "craft:gc makes its write work unknown" -n "$(last_field write_reasons | grep -F 'craft:gc')"
 
-# --- A config/db.php that prints the password and throws.
+# --- A config/db.php that prints the password (also straight to the STDOUT and STDERR streams) and throws.
 mkdir -p "$tmp/repo/config"
-printf '%s\n' '<?php echo "password: " . getenv("CRAFT_DB_PASSWORD"); throw new RuntimeException("no db " . getenv("CRAFT_DB_PASSWORD"));' > "$tmp/repo/config/db.php"
+printf '%s\n' '<?php echo "password: " . getenv("CRAFT_DB_PASSWORD"); fwrite(STDOUT, "stdout: " . getenv("CRAFT_DB_PASSWORD") . "\n"); fwrite(STDERR, "stderr: " . getenv("CRAFT_DB_PASSWORD") . "\n"); throw new RuntimeException("no db " . getenv("CRAFT_DB_PASSWORD"));' > "$tmp/repo/config/db.php"
 git -C "$tmp/repo" add config/db.php
 git -C "$tmp/repo" -c user.name=e2e -c user.email=e2e@example.com commit -q -m "noisy db config"
 check "a deploy whose config/db.php prints the password and throws still succeeds" pass "DB state not measured: config/db.php could not be evaluated" "$dep" deploy production -vvv

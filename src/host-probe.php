@@ -11,7 +11,9 @@ declare(strict_types=1);
  * It exists so that nothing secret or personal passes through Deployer: the DB credentials stay on the host (a
  * command or its output would be printed with -v, and a failing command's message lands in the CI log), and log
  * lines with request data never leave it, only their signatures. Its stdout carries only validated measurement
- * fields or fixed failure codes: whatever the release's autoloader or config/db.php prints is discarded.
+ * fields or fixed failure codes. The release's autoloader and config/db.php run in a child process whose stdout and
+ * stderr go nowhere (an output buffer cannot stop project code that writes to the STDOUT stream itself); the child
+ * hands back only the resolved connection, over a pipe of its own that the parent validates.
  *
  * Written for PHP 7.4 and later, because it runs on the host's PHP, not on the PHP that runs Deployer.
  */
@@ -86,7 +88,7 @@ function parseDotenv(string $contents, array $processEnv = []): array
  *
  * @param array<string, string> $env        Process environment plus the release's .env.
  * @param array<string, mixed>|null $fileConfig What config/db.php returned; null when there is none.
- * @return array{dsn: string, user: string, password: string, driver: string, prefix: string}
+ * @return array{dsn: string, user: string, password: string, driver: string, prefix: string, schema: string}
  */
 function resolveDbConnection(array $env, ?array $fileConfig): array
 {
@@ -100,6 +102,7 @@ function resolveDbConnection(array $env, ?array $fileConfig): array
         'user' => 'USER',
         'password' => 'PASSWORD',
         'database' => 'DATABASE',
+        'schema' => 'SCHEMA',
         'tablePrefix' => 'TABLE_PREFIX',
     ];
 
@@ -183,7 +186,48 @@ function resolveDbConnection(array $env, ?array $fileConfig): array
         'password' => (string) ($config['password'] ?? ''),
         'driver' => $driver,
         'prefix' => $tablePrefix,
+        // Craft's DbConfig::$schema, 'public' unless configured; MySQL has no schema apart from the database.
+        'schema' => $driver === 'pgsql' ? ((string) ($config['schema'] ?? '') ?: 'public') : '',
     ];
+}
+
+/**
+ * Which database a connection reaches, as a hash of driver, host, port, socket, database (or SQLite file), schema
+ * and table prefix: never the user or password. Equal measurements only say something when they are of the same
+ * database; a release that points at another database with the same migrations would otherwise look write-free.
+ *
+ * @param array{dsn: string, driver: string, prefix: string, schema: string} $connection
+ */
+function dbIdentity(array $connection): string
+{
+    $driver = $connection['driver'];
+    $colon = strpos($connection['dsn'], ':');
+    $rest = $colon === false ? '' : substr($connection['dsn'], $colon + 1);
+
+    $params = [];
+    if ($driver === 'sqlite') {
+        $real = $rest !== '' && $rest !== ':memory:' ? realpath($rest) : false;
+        $params['dbname'] = $real === false ? $rest : $real;
+    } else {
+        foreach (explode(';', $rest) as $pair) {
+            $parts = explode('=', $pair, 2);
+            $params[strtolower(trim($parts[0]))] = trim($parts[1] ?? '');
+        }
+    }
+    $port = $params['port'] ?? '';
+    if ($port === '' && $driver !== 'sqlite') {
+        $port = $driver === 'mysql' ? '3306' : '5432';
+    }
+
+    return hash('sha256', implode('|', [
+        $driver,
+        strtolower($params['host'] ?? ''),
+        $port,
+        $params['unix_socket'] ?? '',
+        $params['dbname'] ?? '',
+        $connection['schema'],
+        $connection['prefix'],
+    ]));
 }
 
 /**
@@ -291,17 +335,10 @@ function dbStateLines(PDO $pdo, string $driver, string $prefix): array
 function dbState(string $releaseDir, array $processEnv): string
 {
     try {
-        $envFile = $releaseDir . '/.env';
-        $dotenv = is_readable($envFile) ? parseDotenv((string) file_get_contents($envFile), $processEnv) : [];
-        // Like Craft's createUnsafeImmutable(): a variable already set in the process wins over .env.
-        $env = array_merge($dotenv, $processEnv);
-
-        $fileConfig = null;
-        if (is_file($releaseDir . '/config/db.php')) {
-            $fileConfig = loadDbConfigFile($releaseDir, $dotenv);
-        }
-
-        $connection = resolveDbConnection($env, $fileConfig);
+        // config/db.php is project code: it runs only in the isolated child.
+        $connection = is_file($releaseDir . '/config/db.php')
+            ? isolatedConnection($releaseDir, $processEnv)
+            : releaseConnection($releaseDir, $processEnv, false);
         try {
             $pdo = new PDO($connection['dsn'], $connection['user'], $connection['password'], [
                 PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
@@ -313,12 +350,14 @@ function dbState(string $releaseDir, array $processEnv): string
 
         limitStatements($pdo, $connection['driver']);
         try {
-            return implode("\n", dbStateLines($pdo, $connection['driver'], $connection['prefix'])) . "\n";
+            $lines = dbStateLines($pdo, $connection['driver'], $connection['prefix']);
         } catch (ProbeFailure $failure) {
             throw $failure;
         } catch (Throwable $exception) {
             throw new ProbeFailure('query failed (code ' . preg_replace('/[^A-Za-z0-9]/', '', (string) $exception->getCode()) . ')');
         }
+
+        return "identity\t" . dbIdentity($connection) . "\n" . implode("\n", $lines) . "\n";
     } catch (ProbeFailure $failure) {
         return "unmeasured\t" . $failure->getMessage() . "\n";
     } catch (Throwable $exception) {
@@ -327,8 +366,140 @@ function dbState(string $releaseDir, array $processEnv): string
 }
 
 /**
+ * The connection Craft would open for $releaseDir: its .env under the process environment, plus config/db.php
+ * when $withConfigFile is set (only in the isolated child).
+ *
+ * @param array<string, string> $processEnv
+ * @return array{dsn: string, user: string, password: string, driver: string, prefix: string, schema: string}
+ */
+function releaseConnection(string $releaseDir, array $processEnv, bool $withConfigFile): array
+{
+    $envFile = $releaseDir . '/.env';
+    $dotenv = is_readable($envFile) ? parseDotenv((string) file_get_contents($envFile), $processEnv) : [];
+    // Like Craft's createUnsafeImmutable(): a variable already set in the process wins over .env.
+    $env = array_merge($dotenv, $processEnv);
+
+    $fileConfig = null;
+    if ($withConfigFile && is_file($releaseDir . '/config/db.php')) {
+        $fileConfig = loadDbConfigFile($releaseDir, $dotenv);
+    }
+
+    return resolveDbConnection($env, $fileConfig);
+}
+
+/**
+ * The fixed reasons the child may report; anything else it sends is not passed on.
+ */
+const CHILD_FAILURES = [
+    'unsupported DB driver',
+    'no database configured',
+    'unsupported table prefix',
+    'invalid DB URL',
+    'config/db.php could not be evaluated',
+    'config/db.php returns no array',
+];
+
+/**
+ * Resolve the connection in a child process (`db-connection` mode) that loads the release's autoloader and
+ * config/db.php. Its stdout and stderr go to /dev/null, so nothing the project code writes, to the output buffer
+ * or straight to the STDOUT or STDERR stream, reaches Deployer. The child sends its result as one JSON object on
+ * file descriptor 3; it is used only when it has exactly the expected shape.
+ *
+ * @param array<string, string> $processEnv
+ * @return array{dsn: string, user: string, password: string, driver: string, prefix: string, schema: string}
+ */
+function isolatedConnection(string $releaseDir, array $processEnv): array
+{
+    if (! function_exists('proc_open')) {
+        throw new ProbeFailure('config/db.php cannot be evaluated in isolation (proc_open unavailable)');
+    }
+
+    $process = proc_open(
+        [PHP_BINARY, '-d', 'display_errors=0', '-d', 'log_errors=0', __FILE__, 'db-connection', $releaseDir],
+        [
+            0 => ['file', '/dev/null', 'r'],
+            1 => ['file', '/dev/null', 'w'],
+            2 => ['file', '/dev/null', 'w'],
+            3 => ['pipe', 'w'],
+        ],
+        $pipes,
+        null,
+        $processEnv,
+    );
+    if (! is_resource($process)) {
+        throw new ProbeFailure('config/db.php cannot be evaluated in isolation (proc_open failed)');
+    }
+
+    $received = '';
+    $deadline = microtime(true) + 30;
+    stream_set_blocking($pipes[3], false);
+    while (! feof($pipes[3]) && microtime(true) < $deadline && strlen($received) < 65536) {
+        $read = [$pipes[3]];
+        $write = null;
+        $except = null;
+        if (stream_select($read, $write, $except, 1) > 0) {
+            $received .= (string) fread($pipes[3], 8192);
+        }
+    }
+    $finished = feof($pipes[3]);
+    fclose($pipes[3]);
+    if (! $finished) {
+        proc_terminate($process, 9);
+    }
+    proc_close($process);
+    if (! $finished) {
+        throw new ProbeFailure('config/db.php took too long to evaluate');
+    }
+
+    $result = json_decode($received, true);
+    if (is_array($result) && array_keys($result) === ['failure']) {
+        $reason = in_array($result['failure'], CHILD_FAILURES, true) ? $result['failure'] : 'config/db.php could not be evaluated';
+        throw new ProbeFailure($reason);
+    }
+    $connection = is_array($result) && array_keys($result) === ['connection'] ? $result['connection'] : null;
+    $keys = ['dsn', 'user', 'password', 'driver', 'prefix', 'schema'];
+    if (! is_array($connection) || array_keys($connection) !== $keys
+        || count(array_filter($connection, 'is_string')) !== count($keys)
+        || ! in_array($connection['driver'], ['mysql', 'pgsql', 'sqlite'], true)
+        || ! preg_match('/^[A-Za-z0-9_]*$/', $connection['prefix'])
+    ) {
+        throw new ProbeFailure('config/db.php could not be evaluated');
+    }
+
+    return $connection;
+}
+
+/**
+ * The child side of isolatedConnection(): resolve the connection with config/db.php and write the result to fd 3.
+ */
+function dbConnectionChild(string $releaseDir): int
+{
+    $channel = fopen('php://fd/3', 'wb');
+    if ($channel === false) {
+        return 1;
+    }
+    try {
+        $result = [
+            'connection' => releaseConnection($releaseDir, getenv(), true),
+        ];
+    } catch (ProbeFailure $failure) {
+        $result = [
+            'failure' => $failure->getMessage(),
+        ];
+    } catch (Throwable $exception) {
+        $result = [
+            'failure' => 'config/db.php could not be evaluated',
+        ];
+    }
+    fwrite($channel, (string) json_encode($result, JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE));
+    fclose($channel);
+
+    return 0;
+}
+
+/**
  * Evaluate config/db.php the way Craft does: with the release's autoloader (for craft\helpers\App::env()) and the
- * release's .env in the environment.
+ * release's .env in the environment. Runs only in the isolated child.
  *
  * @param array<string, string> $dotenv
  * @return array<string, mixed>
@@ -343,8 +514,8 @@ function loadDbConfigFile(string $releaseDir, array $dotenv): array
         }
     }
 
-    // Both files are project code: what they print (a debug echo of the password, a notice) is discarded here,
-    // and main() discards anything printed later, by their shutdown functions or destructors.
+    // Both files are project code. The child's stdout and stderr go nowhere, and printed output is dropped here
+    // as well, so it cannot end up in front of the result.
     $level = ob_get_level();
     ob_start();
     try {
@@ -489,11 +660,10 @@ function logBaseline(array $files): array
 }
 
 /**
- * @param list<string> $argv
- */
-/**
  * Writes its result straight to STDOUT: the output buffer opened below swallows everything else, so that is the
  * only thing that reaches Deployer.
+ *
+ * @param list<string> $argv
  */
 function main(array $argv): int
 {
@@ -501,6 +671,9 @@ function main(array $argv): int
     if ($mode === 'db-state') {
         fwrite(STDOUT, dbState((string) ($argv[2] ?? ''), getenv()));
         return 0;
+    }
+    if ($mode === 'db-connection') {
+        return dbConnectionChild((string) ($argv[2] ?? ''));
     }
     if ($mode === 'log-baseline') {
         try {

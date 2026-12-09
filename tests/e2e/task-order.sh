@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Checks where the deployer-tasks hooks land in `dep tree deploy`, with a real `dep`.
-# Usage: bash tests/e2e/task-order.sh (after composer install)
+# Usage: bash tests/e2e/task-order.sh (after composer install). DEP=/path/to/dep runs it with another Deployer.
 set -uo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
-dep="$root/vendor/bin/dep"
+dep="${DEP:-$root/vendor/bin/dep}"
 tmp="$(mktemp -d)"
 failed=0
 

@@ -1005,7 +1005,7 @@ task('lameco:hold:check', function (): void {
 desc('Refuse to publish when the production hold was set during this deploy');
 task('lameco:hold:recheck', function (): void {
     $token = bin2hex(random_bytes(8));
-    run('mkdir -p {{deploy_path}}/shared/.dep && ' . acquireMutexCommand(holdLockPath()) . 'echo ' . $token . ' > "$l/owner"');
+    run('mkdir -p {{deploy_path}}/shared/.dep && { ' . acquireMutexCommand(holdLockPath(), $token) . '}');
     set('lameco_hold_lock_token', $token);
 
     $refusal = holdRefusal();
@@ -1181,6 +1181,27 @@ task('lameco:journal:failed', function (): void {
         'release' => has('lameco_journal_release') ? get('lameco_journal_release') : null,
         'at' => date(DATE_ATOM),
     ]);
+});
+
+// Run by the deploy workflow after a passing health check, for the release that check judged. lameco:rollback only
+// switches back to a release with this verdict; until the workflow calls it, every rollback is refused. It fails
+// loudly (unlike the deploy's own journal events), so the workflow knows when the verdict was not recorded.
+desc('Record that the health check passed for a release (-o release=<release>)');
+task('lameco:journal:healthy', function (): void {
+    $release = optionString('release');
+    if (! preg_match('/^[A-Za-z0-9._-]+$/', $release) || $release === '.' || $release === '..') {
+        throw new \RuntimeException('Pass the release the health check judged: -o release=<release>.');
+    }
+    if (! test('[ -d {{deploy_path}}/releases/' . escapeshellarg($release) . ' ]')) {
+        throw new \RuntimeException('releases/' . $release . ' does not exist on the host.');
+    }
+
+    appendJournal([
+        'event' => 'deploy_healthy',
+        'release' => $release,
+        'at' => date(DATE_ATOM),
+    ]);
+    rawInfo('Release ' . $release . ' journaled as healthy.');
 });
 
 // deploy:cleanup keeps only keep_releases releases (1 on staging), which would delete the release lameco:rollback

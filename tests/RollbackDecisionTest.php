@@ -17,6 +17,7 @@ final class RollbackDecisionTest extends TestCase
         'plugins' => [],
         'project_config' => 'abc',
         'content' => ['count' => 120, 'max_id' => 400, 'updated' => '2026-12-09 10:00:00'],
+        'identity' => 'db-a',
     ];
 
     private const array DB_STATE_MIGRATED = [
@@ -25,6 +26,7 @@ final class RollbackDecisionTest extends TestCase
         'plugins' => [],
         'project_config' => 'abc',
         'content' => ['count' => 120, 'max_id' => 400, 'updated' => '2026-12-09 10:00:00'],
+        'identity' => 'db-a',
     ];
 
     public function testWriteFreeDeployRollsBackToThePreviousJournaledRelease(): void
@@ -350,6 +352,100 @@ final class RollbackDecisionTest extends TestCase
         self::assertStringContainsString('release beta', $decision['reason']);
     }
 
+    public function testRefusesWhenTheDeployMovedToAnotherDatabaseWithEqualMeasurements(): void
+    {
+        // Release 7 points at another database whose Craft tables measure the same as release 6's.
+        $other = self::DB_STATE;
+        $other['identity'] = 'db-b';
+
+        $decision = $this->decide([...$this->deploy('6'), ...$this->deploy('7', '6', dbAfter: $other)], currentDb: $other);
+
+        self::assertFalse($decision['allowed']);
+        self::assertStringContainsString('connection', $decision['reason']);
+    }
+
+    public function testRefusesWhenTheTargetRanOnAnotherDatabase(): void
+    {
+        $other = self::DB_STATE;
+        $other['identity'] = 'db-b';
+
+        $decision = $this->decide([...$this->deploy('6', dbAfter: $other, dbBefore: $other), ...$this->deploy('7', '6')]);
+
+        self::assertFalse($decision['allowed']);
+        self::assertStringContainsString('connection', $decision['reason']);
+    }
+
+    public function testRefusesWhenTheDbIdentityIsMissing(): void
+    {
+        // A measurement from before the identity was recorded.
+        $old = self::DB_STATE;
+        unset($old['identity']);
+
+        $decision = $this->decide([...$this->deploy('6', dbAfter: $old, dbBefore: $old), ...$this->deploy('7', '6')]);
+
+        self::assertFalse($decision['allowed']);
+        self::assertStringContainsString('identity', $decision['reason']);
+    }
+
+    public function testRefusesATargetThatWasNeverJournaledAsHealthy(): void
+    {
+        $decision = $this->decide([...$this->deploy('6', healthy: false), ...$this->deploy('7', '6')]);
+
+        self::assertFalse($decision['allowed']);
+        self::assertStringContainsString('healthy', $decision['reason']);
+    }
+
+    public function testAHealthVerdictForAnotherReleaseDoesNotCount(): void
+    {
+        $events = [
+            ...$this->deploy('6', healthy: false),
+            ...$this->deploy('7', '6', healthy: false),
+            ['event' => 'deploy_healthy', 'release' => '7', 'at' => 't'],
+        ];
+
+        self::assertFalse($this->decide($events)['allowed']);
+    }
+
+    public function testCustomNumericReleaseNamesAreOrderedByTheReleasesLog(): void
+    {
+        // release_name set by the project: 80, 81, 9. Release 81 was never journaled and lies between 80 and 9.
+        $decision = $this->decide(
+            [...$this->deploy('80'), ...$this->deploy('9', '80')],
+            active: '9',
+            rollbackFrom: '9',
+            onDisk: ['80', '81', '9'],
+            logged: ['80', '81', '9'],
+        );
+
+        self::assertFalse($decision['allowed']);
+        self::assertStringContainsString('release 81', $decision['reason']);
+    }
+
+    public function testRefusesAReleaseOnDiskThatTheReleasesLogDoesNotKnow(): void
+    {
+        $decision = $this->decide(
+            [...$this->deploy('6'), ...$this->deploy('7', '6')],
+            onDisk: ['6', '7', '5'],
+            logged: ['6', '7'],
+        );
+
+        self::assertFalse($decision['allowed']);
+        self::assertStringContainsString('release 5', $decision['reason']);
+    }
+
+    public function testRefusesWhenAnUnjournaledReleaseStartedAfterTheBadRelease(): void
+    {
+        // Release 8 started after 7 (journal off, snapshot failed) and stopped before its switch.
+        $decision = $this->decide(
+            [...$this->deploy('6'), ...$this->deploy('7', '6')],
+            onDisk: ['6', '7', '8'],
+            logged: ['6', '7', '8'],
+        );
+
+        self::assertFalse($decision['allowed']);
+        self::assertStringContainsString('release 8', $decision['reason']);
+    }
+
     /**
      * @param list<array<string, mixed>> $events
      * @param list<string> $onDisk
@@ -377,8 +473,9 @@ final class RollbackDecisionTest extends TestCase
         array $unknownTasks = [],
         bool $security = false,
         ?array $dbBefore = self::DB_STATE,
+        bool $healthy = true,
     ): array {
-        return [
+        $events = [
             [
                 'event' => 'deploy_started',
                 'release' => $release,
@@ -392,5 +489,10 @@ final class RollbackDecisionTest extends TestCase
             ['event' => 'deploy_published', 'release' => $release, 'at' => 't'],
             ['event' => 'deploy_finished', 'release' => $release, 'at' => 't'],
         ];
+        if ($healthy) {
+            $events[] = ['event' => 'deploy_healthy', 'release' => $release, 'at' => 't'];
+        }
+
+        return $events;
     }
 }
