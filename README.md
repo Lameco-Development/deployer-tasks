@@ -273,7 +273,7 @@ Three small pieces for when a deploy turns out bad, the same for every project t
 
 A deploy that fails before `deploy:symlink`, also one stopped by `lameco:hold:recheck`, marks its release `BAD_RELEASE` in the failure hooks (a warning when that fails, never a different deploy failure), so a rollback skips that code that never ran live. A deploy killed hard (SIGKILL, a CI timeout) runs no failure hooks and leaves its release unmarked.
 
-**lameco:rollback.** Before you run it, check which release was live and healthy before the bad one: its own journal line (`grep '"release":"<n>"' {{deploy_path}}/.dep/journal`) or `dep releases <host>`. When in doubt, name it: `-o rollback_candidate=<release>`. `dep lameco:rollback <host>` takes the deploy lock, runs Deployer's own `rollback` (its own choice of the previous release, skipping releases marked `BAD_RELEASE`), and then, with restarts that respect `->disable()` and `->select()`, use `sudo -n` (never a password prompt) and, like the cache commands, print no output:
+**lameco:rollback.** Before you run it, establish which release was live and healthy before the bad one, from deployment evidence: its own journal line (`grep '"release":"<n>"' {{deploy_path}}/.dep/journal`, with `"published":true`), the deploy run that put it live, and the site working on it. `dep releases <host>` only helps to find release numbers: it shows when releases were made and which are marked, not which ran live, and a release from before this journal or from a deploy killed hard can sit unmarked in between. Then always name that release: `dep lameco:rollback <host> -o rollback_candidate=<release>`. `dep lameco:rollback <host>` takes the deploy lock, runs Deployer's own `rollback` (its own choice of the previous release, skipping releases marked `BAD_RELEASE`), and then, with restarts that respect `->disable()` and `->select()`, use `sudo -n` (never a password prompt) and, like the cache commands, print no output:
 
 - Craft CMS: restarts PHP-FPM and supervisor first (`storage/` is shared, so no worker of the bad release refills a cleared cache), then `craft clear-caches/compiled-templates`, `clear-caches/data`, and `blitz/cache/clear` when Blitz is installed;
 - Symfony and Kunstmaan: `bin/console cache:clear` first (`var/cache` belongs to each release, and PHP-FPM must not load the old container just before it is replaced), then the restarts;
@@ -288,7 +288,7 @@ Do **not** use it when the deploy being undone:
 
 The old code then runs against a database it does not know. Use a revert PR and a new deploy (`-o lane=revert`) instead, with a database restore when the migrations cannot stay.
 
-**Production hold.** `dep lameco:hold:set <host> -o hold_reason="..."` writes `{{deploy_path}}/shared/.dep/production-hold` (written aside and moved into place); `dep lameco:hold:clear <host>` removes it. While it exists, `lameco:hold:check` (right after `deploy:lock`) stops a normal deploy, and `lameco:hold:recheck` (the last step before `deploy:symlink`) stops a deploy for which the hold was set halfway: that release is not published, the attempt is journaled as failed and the deploy lock is released. Without a hold file both checks are a single `test -e`; the hold is the file's existence, and a reason that cannot be read only shows as empty. A hold set in the moment between the recheck and the switch does not stop that deploy, only the next one. These deploys pass the hold, which stays set:
+**Production hold.** `dep lameco:hold:set <host> -o hold_reason="..."` (the reason is printed in deploy output, so keep it short and free of sensitive details) writes `{{deploy_path}}/shared/.dep/production-hold` (written aside and moved into place); `dep lameco:hold:clear <host>` removes it. While it exists, `lameco:hold:check` (right after `deploy:lock`) stops a normal deploy, and `lameco:hold:recheck` (the last step before `deploy:symlink`) stops a deploy for which the hold was set halfway: that release is not published, the attempt is journaled as failed and the deploy lock is released. Without a hold file both checks are a single `test -e`; the hold is the file's existence, and a reason that cannot be read only shows as empty. A hold set in the moment between the recheck and the switch does not stop that deploy, only the next one. These deploys pass the hold, which stays set:
 
 - `-o lane=security`: a security update;
 - `-o lane=revert`: the revert of the rejected release;
@@ -329,6 +329,7 @@ A rollback ignores the hold and leaves it in place.
 - `lameco:restart_php` and `lameco:restart_supervisor` run after `deploy:symlink`, before `deploy:cleanup`
 - `crontab:sync` and `lameco:update_htpasswd` run after `deploy:success`
 - `lameco:hold:check` runs after `deploy:lock`, `lameco:hold:recheck` last before `deploy:symlink`, and `lameco:hold:unlock_refused` after `deploy:failed`
+- `lameco:mark_unpublished_bad` runs first after `deploy:failed`
 - `lameco:journal:begin` runs after `deploy:release`, `lameco:journal:published` first after `deploy:symlink`, `lameco:journal:deploy` after `deploy` and `lameco:journal:failed` after `deploy:failed`
 
 ## Usage
