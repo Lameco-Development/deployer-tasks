@@ -2,8 +2,6 @@
 
 namespace Deployer;
 
-require_once __DIR__ . '/host-probe.php';
-
 /**
  * Parse .env content into an associative array.
  *
@@ -564,11 +562,10 @@ function holdBlocksDeploy(bool $holdExists, string $lane, bool $overrideHold): b
 }
 
 /**
- * Whether a deploy is a security boundary that `lameco:rollback` never crosses.
+ * Whether a deploy is a security boundary that `lameco:rollback` never goes back past.
  *
- * Route S deploys (`-o lane=security`) always are. A route-W release that carries a new security fix is one too,
- * but it must still be stopped by the hold like any route-W deploy, so the workflow marks it separately with
- * `-o security_boundary=1` instead of changing its lane.
+ * Security deploys (`-o lane=security`) always are. A normal release that carries a security fix must still be
+ * stopped by the hold, so the workflow marks it with `-o security_boundary=1` instead of changing its lane.
  */
 function isSecurityBoundary(string $lane, string $securityBoundaryOption): bool
 {
@@ -576,482 +573,150 @@ function isSecurityBoundary(string $lane, string $securityBoundaryOption): bool
 }
 
 /**
- * Tasks in the deploy that are not known to leave the database alone.
+ * The deploy tasks whose output tells whether migrations were applied, per project type: the recipes' own
+ * migration steps (and `craft:up`, which runs migrate/all and project-config/apply).
  *
- * Any such task may write (a hook that seeds data after deploy:publish, a Symfony `database:migrate`), and a
- * rollback after an unknown write could serve old code against data it does not understand.
- *
- * @param list<string> $taskNames Names of all tasks the deploy runs, hooks included.
- * @param list<string> $allowed   Names or fnmatch() patterns of tasks that only read or whose writes are measured.
- * @return list<string> The unknown task names, each once, in deploy order.
+ * @return list<string>
  */
-function unknownDeployTasks(array $taskNames, array $allowed): array
+function migrationTasks(string $projectType): array
 {
-    $unknown = [];
-    foreach ($taskNames as $name) {
-        foreach ($allowed as $pattern) {
-            if ($name === $pattern || fnmatch($pattern, $name)) {
-                continue 2;
-            }
-        }
-        $unknown[$name] = true;
-    }
-
-    return array_keys($unknown);
+    return match ($projectType) {
+        'craftcms' => ['craft:migrate/all', 'craft:migrate/up', 'craft:up'],
+        'symfony', 'kunstmaan' => ['database:migrate'],
+        'laravel' => ['artisan:migrate'],
+        default => [],
+    };
 }
 
 /**
- * Parse the output of the host probe's DB state (one labelled, tab-separated row per line) into a comparable state.
+ * Extended regular expressions for the output of a migration step: `yes` when migrations were applied, `no` when
+ * there was nothing to apply. Taken from the frameworks' own messages: Craft's MigrateController (migrate/all,
+ * migrate/up), Doctrine Migrations' MigrateCommand and DbalMigrator, Laravel's Migrator.
  *
- * Craft's own schemaVersion is what Craft checks before serving older code ("does not support backtracking"), so
- * it is part of the state; `info.version` is not, because a patch update without migrations changes only that.
- * `content` is a watermark over all elements; dbStateDifferences() leaves it out (editors keep working during a
- * deploy), rollbackDecision() uses it for writes since publication.
- *
- * `identity` is a hash of the connection (driver, host, port, socket, database, schema, table prefix; never the
- * credentials): equal states of two different databases say nothing about each other.
- *
- * @return array{migrations: array<string, array{count: int, last: string}>, craft: string, plugins: array<string, string>, project_config: ?string, content: ?array{count: int, max_id: ?int, updated: ?string}, identity: ?string}|null
- *         Null when the output holds no Craft schemaVersion, so the state is unknown.
+ * @return array{yes: string, no: string}|null
  */
-function parseDbState(string $output): ?array
+function migrationOutputPatterns(string $projectType): ?array
 {
-    if (dbProbeFailure($output) !== null) {
+    return match ($projectType) {
+        'craftcms' => [
+            'yes' => '[0-9]+ migrations? (was|were) applied|Migrated up successfully',
+            'no' => 'No new migrations found',
+        ],
+        'symfony', 'kunstmaan' => [
+            'yes' => 'Successfully migrated',
+            'no' => 'Already at the (latest|current) version|You are already at version|No migrations to execute|there are no registered migrations',
+        ],
+        'laravel' => [
+            'yes' => 'Running migrations|Migrated:',
+            'no' => 'Nothing to migrate',
+        ],
+        default => null,
+    };
+}
+
+/**
+ * Marker line the capture wrapper writes before each captured command's output.
+ */
+const MIGRATION_CAPTURE_MARKER = 'lameco-captured-command';
+
+/**
+ * `{{bin/php}}` for the duration of a migration step: runs $php with the same arguments, exit code and stdout, and
+ * appends the stdout to $captureFile (mode 600). All three recipes run their migration command through
+ * `{{bin/php}}` (`{{bin/console}}` and `{{bin/artisan}}` included), also when a project redefines the task, so this
+ * reads the step's own output without changing the task. Null when $php is more than words of a command (shell
+ * syntax would break inside the wrapper); the step's result then stays unknown.
+ */
+function migrationCaptureCommand(string $php, string $captureFile): ?string
+{
+    if (! preg_match('#^[A-Za-z0-9_./=:+-]+( [A-Za-z0-9_./=:+-]+)*$#', $php)) {
         return null;
     }
 
-    $state = [
-        'migrations' => [],
-        'craft' => null,
-        'plugins' => [],
-        'project_config' => null,
-        'content' => null,
-        'identity' => null,
-    ];
+    $script = 'umask 077; f=$1; shift; o=$(env "$@"); s=$?; '
+        . 'printf "%s\n%s\n" ' . MIGRATION_CAPTURE_MARKER . ' "$o" >> "$f"; printf "%s\n" "$o"; exit $s';
 
-    // Only line breaks: the content line of an empty elements table ends in two empty columns (`content\t0\t\t`).
-    foreach (preg_split('/\r?\n/', trim($output, "\r\n")) as $line) {
-        $columns = explode("\t", $line);
-        switch ($columns[0]) {
-            case 'migration':
-                if (count($columns) === 4) {
-                    $state['migrations'][$columns[1]] = [
-                        'count' => (int) $columns[2],
-                        'last' => $columns[3],
-                    ];
-                }
-                break;
-            case 'craft':
-                $state['craft'] = $columns[1] ?? null;
-                break;
-            case 'plugin':
-                if (count($columns) === 3) {
-                    $state['plugins'][$columns[1]] = $columns[2];
-                }
-                break;
-            case 'identity':
-                if (count($columns) === 2 && preg_match('/^[0-9a-f]{64}$/', $columns[1])) {
-                    $state['identity'] = $columns[1];
-                }
-                break;
-            case 'projectconfig':
-                $state['project_config'] = ($columns[1] ?? 'NULL') === 'NULL' ? null : $columns[1];
-                break;
-            case 'content':
-                if (count($columns) === 4) {
-                    $state['content'] = [
-                        'count' => (int) $columns[1],
-                        'max_id' => $columns[2] === '' ? null : (int) $columns[2],
-                        'updated' => $columns[3] === '' ? null : $columns[3],
-                    ];
-                }
-                break;
-        }
-    }
-
-    if ($state['craft'] === null || $state['craft'] === '') {
-        return null;
-    }
-
-    ksort($state['migrations']);
-    ksort($state['plugins']);
-
-    return $state;
+    return 'sh -c ' . escapeshellarg($script) . ' lameco-capture ' . escapeshellarg($captureFile) . ' ' . $php;
 }
 
 /**
- * The reason the host probe gave for not measuring the DB state, or null when it measured.
+ * A shell command that prints `yes`, `no` or `unknown` for the captured output of a migration step and removes the
+ * capture. The output is judged on the host, so nothing a migration printed passes through Deployer twice.
+ * Unknown: nothing was captured (the step did not run its command through `{{bin/php}}`), or the output matches
+ * neither pattern.
  */
-function dbProbeFailure(string $output): ?string
+function migrationOutcomeCommand(string $projectType, string $captureFile): string
 {
-    return preg_match('/^unmeasured\t(.*)$/m', $output, $match) ? trim($match[1]) : null;
+    $file = escapeshellarg($captureFile);
+    $patterns = migrationOutputPatterns($projectType);
+    if ($patterns === null) {
+        return 'rm -f ' . $file . '; echo unknown';
+    }
+
+    return 'f=' . $file . '; '
+        . 'if ! grep -qx ' . MIGRATION_CAPTURE_MARKER . ' "$f" 2>/dev/null; then echo unknown; '
+        . 'elif grep -Eq ' . escapeshellarg($patterns['yes']) . ' "$f"; then echo yes; '
+        . 'elif grep -Eq ' . escapeshellarg($patterns['no']) . ' "$f"; then echo no; '
+        . 'else echo unknown; fi; rm -f "$f"';
 }
 
 /**
- * Describe how two DB states differ.
- *
- * @return list<string> One line per difference; empty when the states are equal.
+ * The migrations verdict of a deploy that ran several migration steps: `yes` beats `unknown` beats `no`.
  */
-function dbStateDifferences(array $before, array $after): array
+function combineMigrations(string $a, string $b): string
 {
-    $differences = [];
-
-    // A missing identity (a measurement from before it was recorded) is a difference as well: without it, two
-    // equal states may be of two different databases.
-    if (! isset($before['identity'], $after['identity'])) {
-        $differences[] = 'DB identity was not measured';
-    } elseif ($before['identity'] !== $after['identity']) {
-        $differences[] = 'the database connection changed (another database, schema or table prefix)';
-    }
-
-    $tracks = array_unique([...array_keys($before['migrations'] ?? []), ...array_keys($after['migrations'] ?? [])]);
-    sort($tracks);
-    foreach ($tracks as $track) {
-        if (($before['migrations'][$track] ?? null) !== ($after['migrations'][$track] ?? null)) {
-            $differences[] = 'migrations on track ' . $track . ' changed';
+    foreach (['yes', 'unknown'] as $verdict) {
+        if ($a === $verdict || $b === $verdict) {
+            return $verdict;
         }
     }
 
-    if (($before['craft'] ?? null) !== ($after['craft'] ?? null)) {
-        $differences[] = 'Craft schemaVersion changed';
-    }
-
-    $plugins = array_unique([...array_keys($before['plugins'] ?? []), ...array_keys($after['plugins'] ?? [])]);
-    sort($plugins);
-    foreach ($plugins as $plugin) {
-        if (($before['plugins'][$plugin] ?? null) !== ($after['plugins'][$plugin] ?? null)) {
-            $differences[] = 'schemaVersion of plugin ' . $plugin . ' changed';
-        }
-    }
-
-    if (($before['project_config'] ?? null) !== ($after['project_config'] ?? null)) {
-        $differences[] = 'project config changed';
-    }
-
-    return $differences;
+    return $a === 'no' && $b === 'no' ? 'no' : 'unknown';
 }
 
 /**
- * Fold journal events (one JSON object per line in .dep/journal) into one entry per deploy or rollback.
+ * Why `lameco:rollback` must not switch from $current to $target, or null when it may.
  *
- * Each deploy entry gets a write verdict: `yes` when the DB state differs after migrations and project config,
- * `unknown` when that could not be shown (state not measured, a task outside the allowlist ran, the deploy did not
- * finish, no publication event), and `none` only when all of that is shown. Unknown counts as a write for every decision.
+ * A rollback puts old code on the database as it is now, so every deploy after the target (the one being rolled
+ * back, and any later attempt that stopped before its switch) must be journaled without migrations; a missing
+ * entry or an undetermined result counts as migrations. A security deploy after the target would be undone by
+ * the switch, so it refuses as well.
  *
- * @param list<array<string, mixed>> $events
- * @return list<array<string, mixed>>
+ * @param list<array<string, mixed>> $journal        Journal lines, oldest first.
+ * @param list<string>               $releasesLogged Release names in the order of Deployer's .dep/releases_log.
  */
-function foldJournal(array $events): array
+function rollbackRefusal(array $journal, array $releasesLogged, string $current, string $target): ?string
 {
-    $entries = [];
-    $deployIndex = [];
+    $targetAt = array_search($target, $releasesLogged, true);
+    $currentAt = array_search($current, $releasesLogged, true);
+    if ($targetAt === false || $currentAt === false || $targetAt >= $currentAt) {
+        return 'release ' . $target . ' is not a release older than the current release ' . $current . ' in .dep/releases_log.';
+    }
 
-    foreach ($events as $event) {
-        $type = $event['event'] ?? null;
-        $release = isset($event['release']) ? (string) $event['release'] : null;
-
-        if ($type === 'deploy_started' && $release !== null) {
-            $entry = $event;
-            unset($entry['event']);
-            $entry = [
-                'type' => 'deploy',
-                ...$entry,
-                'db_after' => null,
-                'published' => false,
-                'healthy' => false,
-                'status' => 'started',
-            ];
-            $entries[] = $entry;
-            $deployIndex[$release] = count($entries) - 1;
-            continue;
-        }
-
-        if ($type === 'rollback') {
-            $entry = $event;
-            unset($entry['event']);
-            $entries[] = [
-                'type' => 'rollback',
-                ...$entry,
-            ];
-            continue;
-        }
-
-        if ($type === 'deploy_published' && $release !== null && ! isset($deployIndex[$release])) {
-            // Published without a journaled start (`--start-from`, a failed snapshot, the journal switched on
-            // halfway): nothing is known about what this deploy wrote.
-            $entries[] = [
-                'type' => 'deploy',
-                'release' => $release,
-                'previous_release' => null,
-                'unbound' => true,
-                'at' => $event['at'] ?? null,
-                'db_before' => null,
-                'db_after' => null,
-                'published' => true,
-                'healthy' => false,
-                'status' => 'published',
-            ];
-            $deployIndex[$release] = count($entries) - 1;
-            continue;
-        }
-
-        // A failure without a release happened before the snapshot (git, lock): that attempt wrote nothing, and
-        // it must not mark the deploy that may be running next to it.
-        if ($release === null || ! isset($deployIndex[$release])) {
-            continue;
-        }
-        $index = $deployIndex[$release];
-
-        match ($type) {
-            'deploy_measured' => $entries[$index]['db_after'] = $event['db_after'] ?? null,
-            'deploy_published' => $entries[$index]['published'] = true,
-            'deploy_finished' => $entries[$index]['status'] = 'succeeded',
-            'deploy_failed' => $entries[$index]['status'] = 'failed',
-            'deploy_healthy' => $entries[$index]['healthy'] = true,
-            default => null,
-        };
-        if ($type === 'deploy_published' && $entries[$index]['status'] === 'started') {
-            $entries[$index]['status'] = 'published';
+    $deploys = [];
+    foreach ($journal as $line) {
+        if (($line['event'] ?? null) === 'deploy' && isset($line['release'])) {
+            $deploys[(string) $line['release']] = $line;
         }
     }
 
-    foreach ($entries as $i => $entry) {
-        if ($entry['type'] === 'deploy') {
-            [$entries[$i]['write'], $entries[$i]['write_reasons']] = deployWriteVerdict($entry);
+    foreach (array_slice($releasesLogged, $targetAt + 1) as $release) {
+        $deploy = $deploys[$release] ?? null;
+        if ($deploy === null) {
+            return 'the deploy of release ' . $release . ' is not in the journal, so it is unknown whether it applied database migrations.';
+        }
+        if (($deploy['security'] ?? false) === true) {
+            return 'release ' . $release . ' is a security deploy; the target ' . $target . ' is older.';
+        }
+        $migrations = $deploy['migrations'] ?? 'unknown';
+        if ($migrations === 'yes') {
+            return 'the deploy of release ' . $release . ' applied database migrations.';
+        }
+        if ($migrations !== 'no') {
+            return 'it is unknown whether the deploy of release ' . $release . ' applied database migrations.';
         }
     }
 
-    return $entries;
-}
-
-/**
- * @return array{0: string, 1: list<string>}
- */
-function deployWriteVerdict(array $entry): array
-{
-    $before = $entry['db_before'] ?? null;
-    $after = $entry['db_after'] ?? null;
-
-    if (is_array($before) && is_array($after)) {
-        $differences = dbStateDifferences($before, $after);
-        if ($differences !== []) {
-            return ['yes', $differences];
-        }
-    }
-
-    $reasons = [];
-    if (! is_array($before)) {
-        $reasons[] = 'DB state before migrations was not measured';
-    }
-    if (! is_array($after)) {
-        $reasons[] = 'DB state after migrations was not measured';
-    }
-    if (! empty($entry['unknown_tasks'])) {
-        $reasons[] = 'tasks outside the read-only allowlist ran: ' . implode(', ', $entry['unknown_tasks']);
-    }
-    if (($entry['status'] ?? null) !== 'succeeded') {
-        $reasons[] = 'deploy did not finish (status ' . ($entry['status'] ?? 'unknown') . ')';
-    }
-    if (! empty($entry['unbound'])) {
-        $reasons[] = 'release was published without a journal snapshot';
-    } elseif (empty($entry['published'])) {
-        $reasons[] = 'release was never journaled as published';
-    }
-
-    return [$reasons === [] ? 'none' : 'unknown', $reasons];
-}
-
-/**
- * Decide whether `lameco:rollback` may switch back, and to which release.
- *
- * Old code is only trusted on a database it is known to have run on: the database now must equal what the bad
- * deploy left behind, which must equal what it started on, which must equal what the target release left behind
- * when its own deploy finished. Every attempt in between must be write-free as well (a failed attempt may have
- * migrated before it stopped), and no content may have been written since publication. Anything unmeasured counts
- * as a difference.
- *
- * @param list<array<string, mixed>> $entries        Folded journal, oldest first.
- * @param string                     $activeRelease  Release {{current_path}} points at now.
- * @param string                     $rollbackFrom   Release the caller judged bad (`-o rollback_from=`).
- * @param list<string>               $releasesOnDisk Directories under releases/.
- * @param array|null                 $currentDb      DB state measured now; null when it could not be measured.
- * @param list<string>               $releasesLogged Release names from Deployer's .dep/releases_log, oldest first.
- * @return array{allowed: bool, reason: string, target: ?string}
- */
-function rollbackDecision(
-    array $entries,
-    string $activeRelease,
-    string $rollbackFrom,
-    array $releasesOnDisk,
-    ?array $currentDb,
-    array $releasesLogged = [],
-): array {
-    $refuse = fn (string $reason): array => [
-        'allowed' => false,
-        'reason' => $reason,
-        'target' => null,
-    ];
-
-    if ($rollbackFrom === '') {
-        return $refuse('Pass the release that was judged bad: -o rollback_from=<release>.');
-    }
-    if ($activeRelease !== $rollbackFrom) {
-        return $refuse(sprintf('Release %s is not active (active: %s); a newer deploy or rollback replaced it.', $rollbackFrom, $activeRelease ?: 'none'));
-    }
-
-    $badIndex = count($entries) - 1;
-    $bad = $entries === [] ? null : $entries[$badIndex];
-    if ($bad === null || $bad['type'] !== 'deploy' || (string) $bad['release'] !== $rollbackFrom) {
-        return $refuse(sprintf('The last journal entry is not the deploy of release %s, so it is unknown what happened since.', $rollbackFrom));
-    }
-
-    if ($bad['write'] !== 'none') {
-        return $refuse(sprintf(
-            'Deploy of release %s had %s write work (%s); old code could not be trusted with this database.',
-            $rollbackFrom,
-            $bad['write'] === 'yes' ? 'database' : 'unknown',
-            implode('; ', $bad['write_reasons']),
-        ));
-    }
-
-    if ($currentDb === null) {
-        return $refuse('The DB state cannot be measured now, so writes since publication cannot be ruled out.');
-    }
-    $sincePublication = dbStateDifferences($bad['db_after'], $currentDb);
-    if ($sincePublication !== []) {
-        return $refuse('The DB state changed since publication: ' . implode('; ', $sincePublication) . '.');
-    }
-    $contentThen = $bad['db_after']['content'] ?? null;
-    $contentNow = $currentDb['content'] ?? null;
-    if (! is_array($contentThen) || ! is_array($contentNow)) {
-        return $refuse('The content watermark was not measured, so content written since publication cannot be ruled out.');
-    }
-    if ($contentThen !== $contentNow) {
-        return $refuse('Elements (content) were written since publication, by editors or by the cron or queue of release ' . $rollbackFrom . '.');
-    }
-
-    $target = isset($bad['previous_release']) ? (string) $bad['previous_release'] : '';
-    if ($target === '') {
-        return $refuse('The journal names no previous release for release ' . $rollbackFrom . '.');
-    }
-
-    $targetIndex = null;
-    foreach ($entries as $i => $entry) {
-        if ($i < $badIndex && $entry['type'] === 'deploy' && (string) $entry['release'] === $target) {
-            $targetIndex = $i;
-        }
-        if ($entry['type'] === 'rollback' && (string) ($entry['from'] ?? '') === $target) {
-            return $refuse('Release ' . $target . ' was rolled back before, so it is not a healthy release.');
-        }
-    }
-    // `succeeded` only says the deploy command ran to its end; it is the strongest health evidence on the host.
-    if ($targetIndex === null || $entries[$targetIndex]['status'] !== 'succeeded') {
-        return $refuse('Release ' . $target . ' has no finished deploy in the journal, so it is not known to be healthy.');
-    }
-    if (empty($entries[$targetIndex]['published']) || ! empty($entries[$targetIndex]['unbound'])) {
-        return $refuse('Release ' . $target . ' was never journaled as published, so it is not known to have run.');
-    }
-    // The workflow records a passing health check per release with lameco:journal:healthy. Until it does, no
-    // release is known to be healthy and every rollback is refused.
-    if (empty($entries[$targetIndex]['healthy'])) {
-        return $refuse('Release ' . $target . ' was never journaled as healthy (lameco:journal:healthy), so it is not known to be a healthy release.');
-    }
-
-    $targetDb = $entries[$targetIndex]['db_after'] ?? null;
-    $badStart = $bad['db_before'] ?? null;
-    if (! is_array($targetDb) || ! is_array($badStart)) {
-        return $refuse('The DB state after the deploy of release ' . $target . ' or before the deploy of release ' . $rollbackFrom . ' was not measured.');
-    }
-    $inBetween = dbStateDifferences($targetDb, $badStart);
-    if ($inBetween !== []) {
-        return $refuse(sprintf(
-            'The database changed after release %s went live and before release %s started (%s); release %s never ran on it.',
-            $target,
-            $rollbackFrom,
-            implode('; ', $inBetween),
-            $target,
-        ));
-    }
-
-    for ($i = $targetIndex + 1; $i < $badIndex; $i++) {
-        $entry = $entries[$i];
-        if ($entry['type'] === 'deploy' && ($entry['write'] ?? 'unknown') !== 'none') {
-            return $refuse(sprintf(
-                'Deploy attempt of release %s, between %s and %s, had %s write work (%s).',
-                $entry['release'],
-                $target,
-                $rollbackFrom,
-                $entry['write'] === 'yes' ? 'database' : 'unknown',
-                implode('; ', $entry['write_reasons'] ?? []),
-            ));
-        }
-    }
-
-    // A release created after the target that the journal has no attempt for came from a run it never saw (journal
-    // off, snapshot failed, `--start-from`): that run may have migrated, also when it started after the bad release
-    // and stopped before its switch.
-    $journaled = [];
-    foreach ($entries as $entry) {
-        if ($entry['type'] === 'deploy') {
-            $journaled[(string) $entry['release']] = true;
-        }
-    }
-    foreach (array_unique([...$releasesOnDisk, ...$releasesLogged]) as $release) {
-        $release = (string) $release;
-        if (isset($journaled[$release]) || $release === $target || $release === $rollbackFrom) {
-            continue;
-        }
-        $afterTarget = compareReleases($release, $target, $releasesLogged);
-        if ($afterTarget === null) {
-            return $refuse(sprintf('The journal has no attempt for release %s, and its order against release %s is unknown.', $release, $target));
-        }
-        if ($afterTarget > 0) {
-            return $refuse(sprintf(
-                'The journal has no deploy attempt for release %s, created after %s; it may have written to the database.',
-                $release,
-                $target,
-            ));
-        }
-    }
-
-    if (! in_array($target, $releasesOnDisk, true)) {
-        return $refuse('releases/' . $target . ' no longer exists on the host.');
-    }
-
-    // Every journaled security deploy counts, finished or not: rolling back past it could remove a security fix.
-    foreach ($entries as $i => $entry) {
-        if ($i > $targetIndex && $entry['type'] === 'deploy' && ! empty($entry['security'])) {
-            return $refuse(sprintf(
-                'Release %s is older than security release %s; rolling back would remove a security fix.',
-                $target,
-                $entry['release'],
-            ));
-        }
-    }
-
-    return [
-        'allowed' => true,
-        'reason' => 'Rolling back from ' . $rollbackFrom . ' to ' . $target . '.',
-        'target' => $target,
-    ];
-}
-
-/**
- * Order of two releases: by their place in the releases log when there is one (a project's own release_name may
- * be numeric and still not ascend), by number only without a log. Null when they cannot be ordered, also when the
- * log exists but lacks one of them.
- *
- * @param list<string> $releasesLogged
- */
-function compareReleases(string $a, string $b, array $releasesLogged): ?int
-{
-    if ($releasesLogged === []) {
-        return ctype_digit($a) && ctype_digit($b) ? (int) $a <=> (int) $b : null;
-    }
-    $positionA = array_search($a, $releasesLogged, true);
-    $positionB = array_search($b, $releasesLogged, true);
-
-    return $positionA === false || $positionB === false ? null : $positionA <=> $positionB;
+    return null;
 }
 
 /**
@@ -1076,131 +741,40 @@ function deployTaskNames(): array
 }
 
 /**
- * Append one event to {{deploy_path}}/.dep/journal.
+ * Append one line to {{deploy_path}}/.dep/journal, under the journal mutex: a deploy writes its line after
+ * deploy:unlock, when the next deploy or a rollback may be writing too.
  *
- * The line travels base64-encoded: run() would otherwise expand `{{...}}` in log signatures, and the shell would
- * interpret quotes in them. Appends and rotation share the journal mutex: the finished and failed events are
- * written after deploy:unlock, when the next deploy may already be rotating the journal.
+ * The line travels base64-encoded, so neither run() (`{{...}}`) nor the shell (quotes) interprets it.
  */
-function appendJournal(array $event): void
+function appendJournal(array $line): void
 {
-    $line = json_encode($event, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR) . "\n";
+    $json = json_encode($line, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR) . "\n";
     run('mkdir -p {{deploy_path}}/.dep && { ' . mutexCommand(
         '{{deploy_path}}/.dep/journal.lock',
-        'printf %s ' . escapeshellarg(base64_encode($line)) . ' | base64 -d >> {{deploy_path}}/.dep/journal',
+        'printf %s ' . escapeshellarg(base64_encode($json)) . ' | base64 -d >> {{deploy_path}}/.dep/journal',
     ) . '; }');
 }
 
 /**
- * Keep the journal at 1,000 to 2,000 events, under the journal mutex.
- */
-function rotateJournal(): void
-{
-    run('mkdir -p {{deploy_path}}/.dep && { ' . mutexCommand(
-        '{{deploy_path}}/.dep/journal.lock',
-        'cd {{deploy_path}}/.dep && if [ -f journal ] && [ "$(wc -l < journal)" -gt 2000 ]; then tail -n 1000 journal > journal.tmp && mv journal.tmp journal; fi',
-    ) . '; }');
-}
-
-/**
- * The folded journal of the current host, oldest entry first. Only the last 300 events are read: enough for every
- * rollback decision (it looks back to the previous release), and little to print with -v.
+ * The last 300 journal lines of the current host, oldest first; lines that are no JSON object are skipped.
  *
  * @return list<array<string, mixed>>
  */
 function readJournal(): array
 {
-    $events = [];
+    $lines = [];
     foreach (preg_split('/\r?\n/', run('if [ -f {{deploy_path}}/.dep/journal ]; then tail -n 300 {{deploy_path}}/.dep/journal; fi')) as $line) {
-        $event = json_decode($line, true);
-        if (is_array($event)) {
-            $events[] = $event;
+        $decoded = json_decode($line, true);
+        if (is_array($decoded)) {
+            $lines[] = $decoded;
         }
     }
 
-    return foldJournal($events);
+    return $lines;
 }
 
 /**
- * Run host-probe.php on the host; the arguments are passed as shell words (callers quote them). Output is only
- * what the probe validated: never credentials or log lines.
- *
- * The script is stored under its own hash, so it is uploaded once per version instead of with every call (about
- * 20 KB of base64 in each command, printed with -v). The upload replaces older versions atomically.
- */
-function runHostProbe(string $arguments): string
-{
-    $script = (string) file_get_contents(__DIR__ . '/host-probe.php');
-    $name = 'lameco-host-probe-' . substr(hash('sha256', $script), 0, 16) . '.php';
-    $path = '{{deploy_path}}/.dep/' . $name;
-
-    if (! test('[ -f ' . $path . ' ]')) {
-        run(
-            'mkdir -p {{deploy_path}}/.dep && printf %s ' . escapeshellarg(base64_encode($script)) . ' | base64 -d > ' . $path . '.tmp.$$'
-            . ' && mv ' . $path . '.tmp.$$ ' . $path
-            . ' && find {{deploy_path}}/.dep -maxdepth 1 -name \'lameco-host-probe*.php\' ! -name ' . escapeshellarg($name) . ' -exec rm -f {} +',
-        );
-    }
-
-    return run('{{bin/php}} -d display_errors=0 ' . $path . ' ' . $arguments . ' 2>/dev/null', timeout: 60);
-}
-
-/**
- * Measure migration history, schemaVersions, the project config hash and the content watermark from Craft's
- * tables, with the connection Craft itself would use for $releaseDir.
- *
- * The host probe reads the credentials and queries on the host; nothing secret passes through a command line, an
- * output or an exception message. Any failure yields null: an unmeasured state, which every decision treats as a
- * possible write. Only a fixed-text reason is printed.
- */
-function measureDbState(string $releaseDir): ?array
-{
-    try {
-        $output = runHostProbe('db-state ' . escapeshellarg($releaseDir));
-    } catch (\Throwable $exception) {
-        // The exception message holds the command and its output; neither is needed to say that it failed.
-        rawWarning('DB state not measured: the host probe did not finish (' . new \ReflectionClass($exception)->getShortName() . ').');
-        return null;
-    }
-
-    $state = parseDbState($output);
-    if ($state === null) {
-        rawWarning('DB state not measured: ' . (dbProbeFailure($output) ?? 'no Craft schemaVersion found') . '.');
-    }
-
-    return $state;
-}
-
-/**
- * Byte offset and error signatures of the newest log files, so the health check after the deploy can tell new
- * errors from known ones. The host probe reads the last 128 KiB of each file and returns signatures only.
- *
- * @return array<string, array{offset: int, signatures: list<string>}>
- */
-function measureLogBaseline(): array
-{
-    $files = [];
-    foreach (get('lameco_journal_log_files') as $pattern) {
-        // Unquoted, so the shell expands the glob; the patterns come from configuration, not from input.
-        $files[] = '$(ls -1t -- ' . $pattern . ' 2>/dev/null | head -n 2)';
-    }
-    $fpmLog = (string) get('lameco_php_fpm_error_log');
-    if ($fpmLog !== '') {
-        $files[] = escapeshellarg($fpmLog);
-    }
-
-    try {
-        $baseline = json_decode(runHostProbe('log-baseline ' . implode(' ', $files)), true);
-    } catch (\Throwable $exception) {
-        rawWarning('Log baseline not recorded: the host probe did not finish (' . new \ReflectionClass($exception)->getShortName() . ').');
-        return [];
-    }
-
-    return is_array($baseline) ? $baseline : [];
-}
-
-/**
- * A warning with free text in it (a hold reason, a decision): Deployer's warning() runs parse() on its message,
+ * A warning with free text in it (a hold reason, a refusal): Deployer's warning() runs parse() on its message,
  * which throws on `{{...}}` and would expand configuration into it.
  */
 function rawWarning(string $message): void
@@ -1218,27 +792,9 @@ function rawInfo(string $message): void
     output()->writeln('<fg=green;options=bold>info</> ' . \Symfony\Component\Console\Formatter\OutputFormatter::escape($message));
 }
 
-// Health journal: one JSON event per line in {{deploy_path}}/.dep/journal, folded into one entry per deploy or
-// rollback by foldJournal(). The deploy workflow reads the verdict with lameco:journal:last, and lameco:rollback
-// decides from it. Writing the journal must never break a deploy: a missing event leaves the verdict "unknown".
-function journalEvent(string $what, callable $event): void
-{
-    if (! get('lameco_health_journal')) {
-        return;
-    }
-
-    try {
-        appendJournal($event());
-    } catch (\Throwable $exception) {
-        // Not warning() and not the message: warning() parses `{{...}}` and would throw on it, and the message of a
-        // failed run() holds the command and its output.
-        rawWarning('Health journal: ' . $what . ' not recorded (' . failureSummary($exception) . ').');
-    }
-}
-
 /**
- * What failed, without the exception message: the class, and the exit code of a failed command. A message can
- * hold a command's output, and with it whatever a project printed.
+ * What failed, without the exception message: the class, and the exit code of a failed command. A message holds
+ * the command and its output, and with it whatever a project printed.
  */
 function failureSummary(\Throwable $exception): string
 {

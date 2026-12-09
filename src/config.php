@@ -120,55 +120,7 @@ set('lameco_supervisor_configs', ['{{http_user}}.conf']);
 set('lameco_restart_php', true);
 set('lameco_php_config', 'php-fpm-{{http_user}}.service');
 
-// Health journal, rollback and production hold. The journal is on for Craft projects only: its DB state query reads
-// Craft's own tables. Turn it off per project with set('lameco_health_journal', false).
-set('lameco_health_journal', fn () => get('lameco_project_type') === 'craftcms');
-set('lameco_journal_log_files', [
-    '{{deploy_path}}/shared/storage/logs/web-*.log',
-    '{{deploy_path}}/shared/storage/logs/queue-*.log',
-    '{{deploy_path}}/shared/storage/logs/phperrors.log',
-]);
-// Absolute path of the pool's PHP-FPM error log on the host, when the deploy user can read it.
-set('lameco_php_fpm_error_log', '');
-// Deploy tasks that leave the database alone, or whose writes the DB state comparison measures (craft:migrate/all,
-// craft:project-config/apply, and craft:up, which runs exactly those plus content migrations, see
-// craftcms/cms src/console/controllers/UpController.php). Any other task in the deploy, such as a project's own
-// hook, makes its write verdict "unknown". craft:gc is deliberately not here: it hard-deletes rows and runs every
-// plugin's garbage collection handler (craftcms/cms src/services/Gc.php), none of which the comparison sees, so a
-// deploy that runs it (the Craft recipe does) is never rolled back automatically. Add a project's own read-only
-// tasks with add('lameco_journal_allowed_tasks', ['app:warm_cache']), only with proof that they do not write.
-set('lameco_journal_allowed_tasks', [
-    'deploy:info',
-    'deploy:setup',
-    'deploy:lock',
-    'deploy:release',
-    'deploy:update_code',
-    'deploy:env',
-    'deploy:shared',
-    'deploy:writable',
-    'deploy:vendors',
-    'deploy:symlink',
-    'deploy:unlock',
-    'deploy:cleanup',
-    'deploy:success',
-    'craft:clear-caches/*',
-    'craft:migrate/all',
-    'craft:project-config/apply',
-    'craft:up',
-    'crontab:sync',
-    'lameco:verify_deploy_branch',
-    'lameco:prepare_current',
-    'lameco:remove_stub_release',
-    'lameco:build_assets',
-    'lameco:upload_assets',
-    'lameco:restart_php',
-    'lameco:restart_supervisor',
-    'lameco:ensure_cron_lock_dir',
-    'lameco:update_htpasswd',
-    'lameco:warn_webroot_formie_uploads',
-    'lameco:hold:check',
-    'lameco:hold:recheck',
-    'lameco:hold:release',
-    'lameco:hold:unlock_refused',
-    'lameco:journal:*',
-]);
+// Journal of deploys and rollbacks in {{deploy_path}}/.dep/journal, which lameco:rollback decides from. On for every
+// project type: it only appends a line per deploy, and its I/O never fails a deploy. Turn it off with
+// set('lameco_journal', false); lameco:rollback then refuses every rollback.
+set('lameco_journal', true);
