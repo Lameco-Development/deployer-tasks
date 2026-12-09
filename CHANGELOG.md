@@ -1,5 +1,17 @@
 # Changelog
 
+## [3.0.0](https://github.com/Lameco-Development/deployer-tasks/compare/2.5.2...3.0.0) (2026-12-09)
+
+
+### ⚠ BREAKING CHANGES
+
+* de taak lameco:warn_webroot_formie_uploads en de functie Deployer\usesWebrootFormieUploads() bestaan niet meer, en {{lameco_public_dir}}/formie-uploads wordt niet meer gedeeld. Een project dat Formie-uploads nog in @webroot/formie-uploads bewaart, moet ze eerst naar @storage/formie-uploads verhuizen voordat het deze versie gebruikt.
+
+### Features
+
+* deel web/formie-uploads niet meer en verwijder de webroot-waarschuwing ([#88](https://github.com/Lameco-Development/deployer-tasks/pull/88), [7b6d133](https://github.com/Lameco-Development/deployer-tasks/commit/7b6d1338fd8781e4cb1917489fb08cd6586df65c))
+* handmatige `lameco:rollback` voor Craft, Symfony, Kunstmaan en Laravel (Deployers eigen `rollback` met nazorg per projecttype, zonder weigerregels), een deploy-journal (één JSON-regel per deploy, `lameco:journal:last`) en een productie-hold (`lameco:hold:set`/`lameco:hold:clear`); een release die faalt vóór de switch krijgt `BAD_RELEASE` ([#87](https://github.com/Lameco-Development/deployer-tasks/pull/87), [6bf8df0](https://github.com/Lameco-Development/deployer-tasks/commit/6bf8df0c3d87dfcf71768832aba11f198aed7b63))
+
 ## [2.5.2](https://github.com/Lameco-Development/deployer-tasks/compare/2.5.1...2.5.2) (2026-12-02)
 
 
