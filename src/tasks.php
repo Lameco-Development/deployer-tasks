@@ -647,6 +647,13 @@ task('lameco:restart_php', function (): void {
     writeln('Restarting php-fpm service...');
 
     writeln('Restarting php-fpm config: ' . $config . '...');
+    if (get('lameco_rollback_running', false)) {
+        // Not `sudo …`: run() answers a failed sudo with Deployer's password fallback, which prompts (or hangs a
+        // non-interactive run) and writes an askpass file; `sudo -n` fails at once instead. No output either, so -v
+        // and --log show nothing a service printed; the exit status still counts.
+        run('command sudo -n systemctl restart ' . escapeshellarg($config) . ' >/dev/null 2>&1');
+        return;
+    }
     run('sudo systemctl restart ' . escapeshellarg($config));
 });
 
@@ -670,7 +677,8 @@ task('lameco:restart_supervisor', function (): void {
     foreach ($supervisorConfigs as $config) {
         writeln('Restarting supervisor config: ' . $config . '...');
         $configPath = '/etc/projects/supervisor/' . $config;
-        run('supervisorctl -c ' . escapeshellarg($configPath) . ' restart all');
+        // In a rollback without output, as lameco:restart_php.
+        run('supervisorctl -c ' . escapeshellarg($configPath) . ' restart all' . (get('lameco_rollback_running', false) ? ' >/dev/null 2>&1' : ''));
     }
 });
 
@@ -1013,18 +1021,20 @@ task('lameco:hold:unlock_refused', function (): void {
     if (! has('lameco_hold_refused')) {
         return;
     }
-    $failureTasks = array_map(
-        fn (\Deployer\Task\Task $task): string => $task->getName(),
-        Deployer::get()->scriptManager->getTasks('deploy:failed'),
-    );
-    if (! in_array('deploy:unlock', $failureTasks, true)) {
-        run('rm -f {{deploy_path}}/.dep/deploy.lock');
+    // Only a deploy:unlock that runs on this host counts: Deployer skips a disabled task and one whose ->select()
+    // excludes this host.
+    foreach (Deployer::get()->scriptManager->getTasks('deploy:failed') as $task) {
+        if ($task->getName() === 'deploy:unlock' && $task->isEnabled()
+            && \Deployer\Selector\Selector::apply($task->getSelector(), currentHost())) {
+            return;
+        }
     }
+    run('rm -f {{deploy_path}}/.dep/deploy.lock');
 });
 
 desc('Set the production hold (reason via -o hold_reason=...)');
 task('lameco:hold:set', function (): void {
-    $reason = optionString('hold_reason');
+    $reason = rawOption('hold_reason');
     if ($reason === '') {
         throw new GracefulShutdownException('Pass a reason: -o hold_reason="..."');
     }
@@ -1046,7 +1056,7 @@ task('lameco:hold:set', function (): void {
 
 desc('Clear the production hold');
 task('lameco:hold:clear', function (): void {
-    if (! test('[ -f ' . holdPath() . ' ]')) {
+    if (! test('[ -e ' . holdPath() . ' ]')) {
         info('No production hold set.');
         return;
     }
@@ -1059,7 +1069,7 @@ task('lameco:hold:clear', function (): void {
 desc('Remember the release this deploy journals');
 task('lameco:journal:begin', function (): void {
     try {
-        set('lameco_journal_release', basename(run('readlink {{deploy_path}}/release')));
+        set('lameco_journal_release', basename(run('readlink {{deploy_path}}/release', timeout: SIDE_IO_TIMEOUT)));
     } catch (\Throwable $exception) {
         rawWarning('Journal: release not determined (' . failureSummary($exception) . '); this deploy is not journaled.');
     }
@@ -1078,16 +1088,42 @@ task('lameco:journal:deploy', function (): void {
     }
     try {
         $release = (string) get('lameco_journal_release');
-        appendJournal([
+        $written = appendJournal([
             'release' => $release,
-            'sha' => trim(run('cat {{deploy_path}}/releases/' . escapeshellarg($release) . '/REVISION 2>/dev/null || true')) ?: null,
+            'sha' => trim(run('cat {{deploy_path}}/releases/' . escapeshellarg($release) . '/REVISION 2>/dev/null || true', timeout: SIDE_IO_TIMEOUT)) ?: null,
             'at' => date(DATE_ATOM),
             'lane' => optionString('lane'),
             'status' => get('lameco_journal_failed', false) ? 'failed' : 'success',
             'published' => get('lameco_published', false),
         ]);
+        if (! $written) {
+            rawWarning('Journal: .dep/journal is no regular file; this deploy was not recorded.');
+        }
     } catch (\Throwable $exception) {
         rawWarning('Journal: this deploy was not recorded (' . failureSummary($exception) . ').');
+    }
+});
+
+// Deployer lists a release in releases_log when deploy:release creates it, so its rollback would pick a release whose
+// deploy failed before the switch (or was stopped by lameco:hold:recheck): code that never ran live, maybe without
+// vendor/ or assets. BAD_RELEASE makes Deployer's rollback_candidate skip it, and Deployer asks before using it with
+// -o rollback_candidate. Independent of the journal: lameco_journal_release is set before anything is written.
+desc('Mark the release of a deploy that failed before its switch as BAD_RELEASE');
+task('lameco:mark_unpublished_bad', function (): void {
+    if (! has('lameco_journal_release') || get('lameco_published', false)) {
+        return;
+    }
+    try {
+        $release = '{{deploy_path}}/releases/' . escapeshellarg((string) get('lameco_journal_release'));
+        // Never the live release, whatever the flags say.
+        run(
+            'if [ -d ' . $release . ' ] && ! [ {{current_path}} -ef ' . $release . ' ]; then echo '
+            . escapeshellarg(timestamp() . ',deploy failed before publishing') . ' > ' . $release . '/BAD_RELEASE; fi',
+            timeout: SIDE_IO_TIMEOUT,
+        );
+    } catch (\Throwable $exception) {
+        // A warning only: the deploy failure it follows is what this run reports.
+        rawWarning('Could not mark the unpublished release as BAD_RELEASE (' . failureSummary($exception) . '); a rollback may pick it.');
     }
 });
 
@@ -1108,6 +1144,9 @@ task('lameco:journal:last', function (): void {
 // Code only: Deployer's own rollback (its own choice of the previous release, -o rollback_candidate=<release> to pick
 // another), then what the old code needs to run cleanly again. Whether a rollback is safe is not decided here: no
 // static check can prove a deploy ran no migrations, so the human running it decides.
+//
+// invoke() runs Deployer's rollback without the hooks a project hung on `rollback`: this task does its own
+// aftercare, in an order per project type, and a hook could run before it or take the lock this task holds.
 desc('Roll back the code to the previous release and clear caches (no database rollback)');
 task('lameco:rollback', function (): void {
     rawWarning('lameco:rollback only restores code. If the deploy being undone ran migrations or changed Craft project config, use a revert PR (and a database restore if needed) instead.');
@@ -1116,49 +1155,76 @@ task('lameco:rollback', function (): void {
     invoke('deploy:lock');
     try {
         $before = basename(run('readlink {{current_path}}'));
-        invoke('rollback');
+        // Deployer marks the release it leaves as BAD_RELEASE after switching current; when that fails, the old
+        // release is live already and still needs the aftercare.
+        $rollbackFailure = null;
+        try {
+            invoke('rollback');
+        } catch (\Throwable $exception) {
+            $rollbackFailure = $exception;
+        }
         $target = basename(run('readlink {{current_path}}'));
         if ($target === $before) {
+            if ($rollbackFailure !== null) {
+                throw $rollbackFailure;
+            }
             // Deployer's rollback returns without switching when its confirmation for a BAD_RELEASE candidate is
             // declined (also in a non-interactive run).
             throw new GracefulShutdownException('Nothing was rolled back: current still points at release ' . $before . '.');
         }
 
-        // Restart first: until then, PHP-FPM and queue workers keep running the rolled-back release and could fill
-        // the caches again right after they were cleared. With their hooks, ->disable() and ->select(), as in a deploy.
-        $steps = [
+        // The restarts with their hooks, ->disable() and ->select(), as in a deploy; without a sudo password prompt
+        // and without output (see lameco:restart_php).
+        set('lameco_rollback_running', true);
+        $restarts = [
             'lameco:restart_php' => fn () => invokeWithHooks('lameco:restart_php'),
             'lameco:restart_supervisor' => fn () => invokeWithHooks('lameco:restart_supervisor'),
         ];
+        // The cache commands send their output nowhere: -v and --log would show it, and with it whatever a project
+        // prints. A failure is still reported, by its exit code.
+        $quiet = ' >/dev/null 2>&1';
         switch (get('lameco_project_type')) {
             case 'craftcms':
-                // Templates compiled and data cached by the rolled-back release must not outlive it.
-                $steps['craft clear-caches/compiled-templates'] = fn () => run('{{bin/php}} {{current_path}}/craft clear-caches/compiled-templates --interactive=0');
-                $steps['craft clear-caches/data'] = fn () => run('{{bin/php}} {{current_path}}/craft clear-caches/data --interactive=0');
-                $steps['craft blitz/cache/clear'] = function (): void {
-                    if (test('[ -d {{current_path}}/vendor/putyourlightson/craft-blitz ]')) {
-                        run('{{bin/php}} {{current_path}}/craft blitz/cache/clear --interactive=0');
-                    }
-                };
+                // Restart first: storage/ is shared, so until the restart PHP-FPM and queue workers of the
+                // rolled-back release could fill the caches again right after they were cleared. Templates
+                // compiled and data cached by that release must not outlive it.
+                $steps = $restarts + [
+                    'craft clear-caches/compiled-templates' => fn () => run('{{bin/php}} {{current_path}}/craft clear-caches/compiled-templates --interactive=0' . $quiet),
+                    'craft clear-caches/data' => fn () => run('{{bin/php}} {{current_path}}/craft clear-caches/data --interactive=0' . $quiet),
+                    'craft blitz/cache/clear' => function () use ($quiet): void {
+                        if (test('[ -d {{current_path}}/vendor/putyourlightson/craft-blitz ]')) {
+                            run('{{bin/php}} {{current_path}}/craft blitz/cache/clear --interactive=0' . $quiet);
+                        }
+                    },
+                ];
                 break;
             case 'symfony':
             case 'kunstmaan':
-                // As the recipe's deploy:cache:clear: the environment comes from the shared .env. Through
-                // {{current_path}}, not {{bin/console}}: that resolves to a leftover release/ of a failed deploy.
-                $steps['bin/console cache:clear'] = fn () => run('cd {{current_path}} && {{bin/php}} {{current_path}}/bin/console cache:clear --no-interaction');
+                // Clear first: var/cache belongs to each release, so workers of the rolled-back release cannot
+                // touch this one's, and cache:clear replaces the container that PHP-FPM would otherwise have loaded
+                // into OPcache just before. As the recipe's deploy:cache:clear: the environment comes from the
+                // shared .env. Through {{current_path}}, not {{bin/console}}: that resolves to a leftover release/
+                // of a failed deploy.
+                $steps = [
+                    'bin/console cache:clear' => fn () => run('cd {{current_path}} && {{bin/php}} {{current_path}}/bin/console cache:clear --no-interaction' . $quiet),
+                ] + $restarts;
                 break;
             case 'laravel':
-                // Only what lives in the shared storage/ and was written by the rolled-back release: compiled views
-                // and the application cache. The config, route and event caches are in bootstrap/cache of each
-                // release, built for that release when it was deployed; optimize:clear would delete the old
-                // release's valid ones and leave it without them.
-                $steps['artisan view:clear'] = fn () => run('cd {{current_path}} && {{bin/php}} {{current_path}}/artisan view:clear');
-                $steps['artisan cache:clear'] = fn () => run('cd {{current_path}} && {{bin/php}} {{current_path}}/artisan cache:clear');
+                // Restart first, as Craft: storage/ is shared. Only what lives there and was written by the
+                // rolled-back release: compiled views and the application cache. The config, route and event caches
+                // are in bootstrap/cache of each release, built for that release when it was deployed;
+                // optimize:clear would delete the old release's valid ones and leave it without them.
+                $steps = $restarts + [
+                    'artisan view:clear' => fn () => run('cd {{current_path}} && {{bin/php}} {{current_path}}/artisan view:clear' . $quiet),
+                    'artisan cache:clear' => fn () => run('cd {{current_path}} && {{bin/php}} {{current_path}}/artisan cache:clear' . $quiet),
+                ];
                 break;
+            default:
+                $steps = $restarts;
         }
 
         // Each step runs even when an earlier one fails: the old release is live already and needs all of them.
-        $problems = [];
+        $problems = $rollbackFailure === null ? [] : ['Deployer rollback (' . failureSummary($rollbackFailure) . ')'];
         foreach ($steps as $name => $step) {
             try {
                 $step();
@@ -1208,5 +1274,6 @@ if (in_array(get('lameco_project_type'), ['symfony', 'kunstmaan'], true)) {
 after('deploy:lock', 'lameco:hold:check');
 after('deploy:release', 'lameco:journal:begin');
 after('deploy', 'lameco:journal:deploy');
+after('deploy:failed', 'lameco:mark_unpublished_bad');
 after('deploy:failed', 'lameco:hold:unlock_refused');
 after('deploy:failed', 'lameco:journal:failed');

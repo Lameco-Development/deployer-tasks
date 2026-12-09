@@ -65,6 +65,7 @@ setup() { # craftcms|symfony|kunstmaan|laravel absolute|home -> a project in $tm
   cat > "$dir/php" << SH
 #!/usr/bin/env bash
 echo "\$*" >> "$dir/php.log"
+echo "php \$*" >> "$dir/order.log"
 mode="\$(cat "$dir/migrate-mode" 2>/dev/null || echo none)"
 case "\$*" in
   *migrate/all*|*doctrine:migrations:migrate*|*artisan\ migrate*)
@@ -73,6 +74,7 @@ case "\$*" in
     fi
     if [ "\$mode" = fail ]; then echo "Migration failed. The rest of the migrations are canceled."; exit 1; fi
     echo "No new migrations found." ;;
+  *clear*) echo "aftercare-output-marker" >&2 ;;
   *artisan\ --version*) echo "Laravel Framework 11.0.0" ;;
   *console\ --version*) echo "Symfony 7.2.0 (env: prod, debug: false)" ;;
 esac
@@ -80,8 +82,8 @@ SH
   # ssh [options] host command: the command (": id; bash -s") runs here, reading the script from stdin.
   printf '#!/usr/bin/env bash\nexport HOME="%s"\nexec bash -c "${@: -1}"\n' "$dir" > "$dir/bin/ssh"
   printf '#!/usr/bin/env bash\nif [ "${1:-}" = "-l" ]; then cat "%s/crontab" 2>/dev/null; else cp "$1" "%s/crontab"; fi\n' "$dir" "$dir" > "$dir/bin/crontab"
-  printf '#!/usr/bin/env bash\n[ -f "%s/fail-sudo" ] && exit 1\necho "sudo $*" >> "%s/services.log"\n' "$dir" "$dir" > "$dir/bin/sudo"
-  printf '#!/usr/bin/env bash\necho "supervisorctl $*" >> "%s/services.log"\n' "$dir" > "$dir/bin/supervisorctl"
+  printf '#!/usr/bin/env bash\n[ -f "%s/fail-sudo" ] && exit 1\necho "sudo $*" | tee -a "%s/order.log" >> "%s/services.log"\n' "$dir" "$dir" "$dir" > "$dir/bin/sudo"
+  printf '#!/usr/bin/env bash\necho "supervisorctl $*" | tee -a "%s/order.log" >> "%s/services.log"\n' "$dir" "$dir" > "$dir/bin/supervisorctl"
   chmod +x "$dir/php" "$dir/bin/"*
   export PATH="$dir/bin:$base_path"
 
@@ -124,8 +126,13 @@ PHP
 
 migrate_mode() { printf '%s' "$1" > "$dir/migrate-mode"; }
 
-common_cases() { # craftcms|symfony|kunstmaan|laravel, deploy_path style, aftercare command the rollback must run
-  local type="$1" style="$2" aftercare="$3"
+# Line number of the first line in order.log that contains the text; empty when there is none.
+first_line() { grep -nF -- "$1" "$dir/order.log" 2>/dev/null | head -n 1 | cut -d: -f1; }
+
+latest_release() { ls "$host/releases" | sort -n | tail -n 1; }
+
+common_cases() { # craftcms|symfony|kunstmaan|laravel, deploy_path style, aftercare command the rollback must run, cache-first|restart-first
+  local type="$1" style="$2" aftercare="$3" order="$4"
   setup "$type" "$style"
   echo "--- $type ($style deploy_path)"
   check "$type: release 1 deploys" pass "successfully deployed" "$dep" deploy production
@@ -134,25 +141,34 @@ common_cases() { # craftcms|symfony|kunstmaan|laravel, deploy_path style, afterc
   assert "$type: release 2 is journaled as a success" "$(last_field status)" = success
   assert "$type: release 2 is journaled as published" "$(last_field published)" = true
 
-  rm -f "$dir/php.log" "$dir/services.log"
-  check "$type: rollback warns that it only restores code" pass "only restores code" "$dep" lameco:rollback production
+  rm -f "$dir/php.log" "$dir/services.log" "$dir/order.log"
+  check "$type: rollback warns that it only restores code" pass "only restores code" "$dep" lameco:rollback production -vvv
   assert "$type: the rollback reports the release it went to" -n "$(grep -F 'Rolled back to release 1' "$tmp/last-output.log")"
   assert "$type: current points at release 1" "$(current)" = 1
   assert "$type: release 2 is marked bad" -f "$host/releases/2/BAD_RELEASE"
   assert "$type: aftercare ran $aftercare" -n "$(grep -F -- "$aftercare" "$dir/php.log" 2>/dev/null)"
-  assert "$type: php-fpm was restarted" -n "$(grep -F 'sudo systemctl restart' "$dir/services.log" 2>/dev/null)"
+  assert "$type: php-fpm was restarted without a sudo password prompt" -n "$(grep -F 'sudo -n systemctl restart' "$dir/services.log" 2>/dev/null)"
   assert "$type: supervisor was restarted" -n "$(grep -F 'supervisorctl' "$dir/services.log" 2>/dev/null)"
+  local cache_line restart_line
+  cache_line="$(first_line "$aftercare")"
+  restart_line="$(first_line 'sudo -n systemctl restart')"
+  if [ "$order" = cache-first ]; then
+    assert "$type: the cache was cleared before the restarts" -n "$cache_line" -a -n "$restart_line" -a "${cache_line:-0}" -lt "${restart_line:-0}"
+  else
+    assert "$type: the restarts ran before the caches were cleared" -n "$cache_line" -a -n "$restart_line" -a "${restart_line:-0}" -lt "${cache_line:-0}"
+  fi
+  assert "$type: the aftercare output is not echoed with -vvv" -z "$(grep -F 'aftercare-output-marker' "$tmp/last-output.log")"
   assert "$type: the rollback leaves no deploy lock" ! -f "$host/.dep/deploy.lock"
 }
 
 base_path="$PATH"
 
-common_cases symfony home "bin/console cache:clear"
-common_cases kunstmaan home "bin/console cache:clear"
-common_cases laravel home "artisan view:clear"
+common_cases symfony home "bin/console cache:clear" cache-first
+common_cases kunstmaan home "bin/console cache:clear" cache-first
+common_cases laravel home "artisan view:clear" restart-first
 assert "laravel: aftercare cleared the application cache" -n "$(grep -F 'artisan cache:clear' "$dir/php.log")"
 assert "laravel: aftercare left the release's own config cache alone" -z "$(grep -F 'optimize:clear' "$dir/php.log")"
-common_cases craftcms absolute "craft clear-caches/compiled-templates"
+common_cases craftcms absolute "craft clear-caches/compiled-templates" restart-first
 assert "craftcms: aftercare cleared the data caches" -n "$(grep -F 'clear-caches/data' "$dir/php.log")"
 
 # --- Craft (current is release 1, release 2 is BAD_RELEASE).
@@ -162,15 +178,19 @@ check "release 4 fails in its migration step" stop "deploy:failed" "$dep" deploy
 assert "release 4 is journaled as failed" "$(last_field status)" = failed
 assert "release 4 is journaled as not published" "$(last_field published)" = false
 assert "the live release is still 3" "$(current)" = 3
+assert "release 4, which never went live, is marked BAD_RELEASE" -f "$host/releases/4/BAD_RELEASE"
+assert "the live release 3 is not marked" ! -f "$host/releases/3/BAD_RELEASE"
 migrate_mode none
 # The Craft recipe keeps the deploy lock of a failed deploy; this project has no deploy:unlock hook of its own.
 rm -f "$host/.dep/deploy.lock"
 
-# Journal I/O never fails a deploy.
-mv "$host/.dep/journal" "$host/.dep/journal.bak" && mkdir "$host/.dep/journal"
-check "a deploy whose journal cannot be written still succeeds" pass "successfully deployed" "$dep" deploy production
-assert "it warns that the deploy was not recorded" -n "$(grep -F 'Journal: this deploy was not recorded' "$tmp/last-output.log")"
-rmdir "$host/.dep/journal" && mv "$host/.dep/journal.bak" "$host/.dep/journal"
+# Journal I/O never fails or stalls a deploy: a FIFO would block the append until the command timed out.
+mv "$host/.dep/journal" "$host/.dep/journal.bak" && mkfifo "$host/.dep/journal"
+started=$SECONDS
+check "a deploy whose journal is a FIFO still succeeds" pass "successfully deployed" "$dep" deploy production
+assert "it does not wait on the FIFO" $((SECONDS - started)) -lt 60
+assert "it warns that the journal is no regular file" -n "$(grep -F 'Journal: .dep/journal is no regular file' "$tmp/last-output.log")"
+rm -f "$host/.dep/journal" && mv "$host/.dep/journal.bak" "$host/.dep/journal"
 
 echo other-run > "$host/.dep/deploy.lock"
 check "rollback while another run holds the lock is refused" stop "locked" "$dep" lameco:rollback production
@@ -193,11 +213,11 @@ printf "<?php\nnamespace Deployer;\nrequire __DIR__ . '/deploy.php';\ntask('lame
 rm -f "$dir/services.log"
 check "a rollback with supervisor disabled succeeds" pass "Rolled back to release 5" "$dep" -f disabled.php lameco:rollback production
 assert "the disabled supervisor restart did not run" -z "$(grep -F 'supervisorctl' "$dir/services.log" 2>/dev/null)"
-assert "php-fpm was still restarted" -n "$(grep -F 'sudo systemctl restart' "$dir/services.log" 2>/dev/null)"
+assert "php-fpm was still restarted" -n "$(grep -F 'sudo -n systemctl restart' "$dir/services.log" 2>/dev/null)"
 
 # --- Craft: the production hold.
-check "the hold is set" pass "Production hold set" "$dep" lameco:hold:set production -o hold_reason="the release broke {{deploy_path}}"
-check "a normal deploy is refused under hold" stop "Production hold is set: the release broke" "$dep" deploy production
+check "the hold is set" pass "Production hold set: the release broke {{unknown}} a=b" "$dep" lameco:hold:set production -o hold_reason="the release broke {{unknown}} a=b"
+check "a normal deploy is refused under hold" stop "Production hold is set: the release broke {{unknown}} a=b" "$dep" deploy production
 assert "the refused deploy leaves no lock" ! -f "$host/.dep/deploy.lock"
 check "a security deploy passes the hold" pass "successfully deployed" "$dep" deploy production -o lane=security
 assert "the security deploy is journaled with its lane" "$(last_field lane)" = security
@@ -215,6 +235,7 @@ assert "the live release is unchanged" "$(current)" = "$live"
 assert "the stopped deploy leaves no lock, without a deploy:unlock hook of the project" ! -f "$host/.dep/deploy.lock"
 assert "the stopped deploy is journaled as failed" "$(last_field status)" = failed
 assert "the stopped deploy is journaled as not published" "$(last_field published)" = false
+assert "the release the hold stopped is marked BAD_RELEASE" -f "$host/releases/$(latest_release)/BAD_RELEASE"
 check "that hold is cleared" pass "Production hold cleared" "$dep" lameco:hold:clear production
 
 # The same with a project that releases the lock in its own deploy:failed hook: removed once, by that hook.
@@ -223,7 +244,60 @@ check "a hold set during the deploy stops publication with the project's unlock 
 rm -f "$dir/project-unlock" "$dir/hold-during-deploy"
 assert "that stopped deploy leaves no lock" ! -f "$host/.dep/deploy.lock"
 check "that hold is cleared too" pass "Production hold cleared" "$dep" lameco:hold:clear production
+
+# A project whose deploy:unlock runs on staging only: on production nothing else releases the lock.
+printf "<?php\nnamespace Deployer;\nrequire __DIR__ . '/deploy.php';\nafter('deploy:failed', 'deploy:unlock');\ntask('deploy:unlock')->select('stage=staging');\n" > staging-unlock.php
+touch "$dir/hold-during-deploy"
+check "a hold set during the deploy stops publication with an unlock hook for staging only" stop "The release was not published" "$dep" -f staging-unlock.php deploy production
+rm -f "$dir/hold-during-deploy"
+assert "that stopped deploy leaves no lock either" ! -f "$host/.dep/deploy.lock"
+check "that hold is cleared as well" pass "Production hold cleared" "$dep" lameco:hold:clear production
 check "the next deploy publishes" pass "successfully deployed" "$dep" deploy production
+
+# A hold file whose reason cannot be read still holds, and still lets the passing deploys through.
+mkdir -p "$host/shared/.dep" && printf 'no json {{unknown}}' > "$host/shared/.dep/production-hold"
+check "a hold file without JSON refuses a normal deploy" stop "Production hold is set:" "$dep" deploy production
+check "a hold file without JSON lets a security deploy pass" pass "successfully deployed" "$dep" deploy production -o lane=security
+if [ "$(id -u)" != 0 ]; then
+  chmod 000 "$host/shared/.dep/production-hold"
+  check "an unreadable hold file refuses a normal deploy" stop "Production hold is set:" "$dep" deploy production
+  check "an unreadable hold file lets a revert deploy pass" pass "successfully deployed" "$dep" deploy production -o lane=revert
+  chmod 644 "$host/shared/.dep/production-hold"
+fi
+check "the unreadable hold is cleared" pass "Production hold cleared" "$dep" lameco:hold:clear production
+
+# The rollback skips releases that never went live: A live, B fails before its switch, H is stopped by the hold,
+# C goes live and turns out bad; the rollback lands on A.
+a="$(current)"
+migrate_mode fail
+check "release B fails in its migration step" stop "deploy:failed" "$dep" deploy production
+migrate_mode none
+b="$(latest_release)"
+rm -f "$host/.dep/deploy.lock"
+assert "release B is marked BAD_RELEASE" -f "$host/releases/$b/BAD_RELEASE"
+touch "$dir/hold-during-deploy"
+check "release H is stopped by the hold" stop "The release was not published" "$dep" deploy production
+rm -f "$dir/hold-during-deploy"
+h="$(latest_release)"
+check "the hold of H is cleared" pass "Production hold cleared" "$dep" lameco:hold:clear production
+check "release C deploys" pass "successfully deployed" "$dep" deploy production
+c="$(current)"
+check "the rollback from C succeeds" pass "Rolled back to release $a" "$dep" lameco:rollback production
+assert "the rollback skipped B ($b) and H ($h) and landed on A ($a)" "$(current)" = "$a"
+assert "C is marked BAD_RELEASE" -f "$host/releases/$c/BAD_RELEASE"
+
+# Deployer switches current first and marks the release it leaves afterwards; when that marking fails, the old
+# release is live and still gets its aftercare, and the rollback exits non-zero.
+check "release D deploys" pass "successfully deployed" "$dep" deploy production
+d="$(current)"
+mkdir "$host/releases/$d/BAD_RELEASE"
+rm -f "$dir/php.log" "$dir/services.log"
+check "a rollback whose BAD_RELEASE marking fails reports it" stop "Deployer rollback" "$dep" lameco:rollback production
+rmdir "$host/releases/$d/BAD_RELEASE"
+assert "that rollback switched current to A ($a)" "$(current)" = "$a"
+assert "php-fpm was restarted after the failed marking" -n "$(grep -F 'sudo -n systemctl restart' "$dir/services.log" 2>/dev/null)"
+assert "the caches were cleared after the failed marking" -n "$(grep -F 'clear-caches/data' "$dir/php.log" 2>/dev/null)"
+assert "that rollback leaves no deploy lock" ! -f "$host/.dep/deploy.lock"
 
 if [ "$failed" -eq 0 ]; then
   rm -rf "$tmp"

@@ -549,16 +549,48 @@ function optionString(string $name): string
 }
 
 /**
- * Append one line to {{deploy_path}}/.dep/journal.
+ * A `-o name=value` option exactly as typed (the last one wins); empty when it was not passed.
+ *
+ * For free text (a hold reason): get() runs parse() on it, which throws on `{{...}}` or expands configuration into
+ * it, and Deployer's own option handling cuts a value at its second `=` and turns `1` or `true` into a bool.
+ */
+function rawOption(string $name): string
+{
+    $value = '';
+    foreach ((array) input()->getOption('option') as $option) {
+        $parts = explode('=', (string) $option, 2);
+        if (trim($parts[0]) === $name) {
+            $value = trim($parts[1] ?? '');
+        }
+    }
+
+    return $value;
+}
+
+/**
+ * Seconds a journal command or the read of the hold reason may take: neither is worth stalling a deploy for: without this, a journal path
+ * that blocks (a FIFO, a hung mount) holds the deploy for Deployer's default 300 seconds per command.
+ */
+const SIDE_IO_TIMEOUT = 15;
+
+/**
+ * Append one line to {{deploy_path}}/.dep/journal; false when that path exists but is no regular file (then nothing
+ * is written: appending to a FIFO or a device would block or go nowhere).
  *
  * The line travels base64-encoded, so neither run() (`{{...}}`) nor the shell (quotes) interprets it. A deploy
  * writes its line after deploy:unlock, when the next deploy may be writing too; the line is far below the page size
  * and base64 writes it with one write() to a file opened for appending, so two lines do not interleave.
  */
-function appendJournal(array $line): void
+function appendJournal(array $line): bool
 {
     $json = json_encode($line, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR) . "\n";
-    run('mkdir -p {{deploy_path}}/.dep && printf %s ' . escapeshellarg(base64_encode($json)) . ' | base64 -d >> {{deploy_path}}/.dep/journal');
+
+    return run(
+        'mkdir -p {{deploy_path}}/.dep && j={{deploy_path}}/.dep/journal'
+        . ' && if [ -e "$j" ] && ! [ -f "$j" ]; then echo not-regular;'
+        . ' else printf %s ' . escapeshellarg(base64_encode($json)) . ' | base64 -d >> "$j"; fi',
+        timeout: SIDE_IO_TIMEOUT,
+    ) !== 'not-regular';
 }
 
 /**
@@ -569,7 +601,7 @@ function appendJournal(array $line): void
  */
 function lastJournalLine(): ?array
 {
-    $line = json_decode(run('if [ -f {{deploy_path}}/.dep/journal ]; then tail -n 1 {{deploy_path}}/.dep/journal; fi'), true);
+    $line = json_decode(run('if [ -f {{deploy_path}}/.dep/journal ]; then tail -n 1 {{deploy_path}}/.dep/journal; fi', timeout: SIDE_IO_TIMEOUT), true);
 
     return is_array($line) ? $line : null;
 }
@@ -615,15 +647,23 @@ function holdPath(): string
 /**
  * The refusal message when the production hold stops this deploy, or null when it may go on. Without a hold file it
  * only runs one `test`, so a deploy without a hold cannot fail here on anything but the connection itself.
+ *
+ * The hold is the existence of the path; its content is only the reason shown. A reason that cannot be read (no
+ * regular file, no permission, a read that hangs, no JSON) is shown as empty: it neither lifts the hold nor stops
+ * the deploys that pass it.
  */
 function holdRefusal(): ?string
 {
-    if (! test('[ -f ' . holdPath() . ' ]')) {
+    if (! test('[ -e ' . holdPath() . ' ]')) {
         return null;
     }
 
-    $hold = json_decode(run('cat ' . holdPath() . ' 2>/dev/null || true'), true);
-    $reason = is_array($hold) ? (string) ($hold['reason'] ?? '') : '';
+    try {
+        $hold = json_decode(run('if [ -f ' . holdPath() . ' ]; then cat ' . holdPath() . ' 2>/dev/null; fi; true', timeout: SIDE_IO_TIMEOUT), true);
+    } catch (\Throwable) {
+        $hold = null;
+    }
+    $reason = is_array($hold) && is_scalar($hold['reason'] ?? null) ? (string) $hold['reason'] : '';
     $lane = optionString('lane');
     $override = in_array(optionString('override_hold'), ['1', 'true'], true);
 
