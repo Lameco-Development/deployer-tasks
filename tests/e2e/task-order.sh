@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Checks where the deployer-tasks hooks land in `dep tree deploy`, with a real `dep`.
-# Usage: bash tests/e2e/task-order.sh (after composer install)
+# Usage: bash tests/e2e/task-order.sh (after composer install). DEP=/path/to/dep runs it with another Deployer.
 set -uo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
-dep="$root/vendor/bin/dep"
+dep="${DEP:-$root/vendor/bin/dep}"
 tmp="$(mktemp -d)"
 failed=0
 
@@ -41,6 +41,41 @@ before "php-fpm restarts before the previous release is removed" lameco:restart_
 before "supervisor restarts after the switch" deploy:symlink lameco:restart_supervisor
 before "supervisor restarts before the previous release is removed" lameco:restart_supervisor deploy:cleanup
 before "current_path is prepared before deploy:setup" lameco:prepare_current deploy:setup
+before "the hold is checked under the lock" deploy:lock lameco:hold:check
+before "the hold is checked before a release is created" lameco:hold:check deploy:release
+before "the journal learns the release under the lock" deploy:release lameco:journal:begin
+before "assets are built before the hold is checked again" lameco:upload_assets lameco:hold:recheck
+before "the hold is checked again right before the switch" lameco:hold:recheck deploy:symlink
+before "the deploy is journaled after crontab:sync" crontab:sync lameco:journal:deploy
+
+before "the release counts as published right after the switch" deploy:symlink lameco:journal:published
+before "the release counts as published before the restarts" lameco:journal:published lameco:restart_php
+
+# Each recipe: the hold is checked again after the recipe's own steps (migrations included), right before the switch.
+recipe_checks() { # recipe name
+  tree="$("$dep" tree deploy 2>&1)"
+  before "$1: the hold is checked again after composer install" deploy:vendors lameco:hold:recheck
+  before "$1: the hold is checked again right before the switch" lameco:hold:recheck deploy:symlink
+}
+cat > deploy.php << PHP
+<?php
+namespace Deployer;
+require 'recipe/craftcms.php';
+require '$root/src/tasks.php';
+localhost('staging');
+PHP
+recipe_checks Craft
+
+rm craft
+mkdir -p bin src
+touch bin/console src/Kernel.php
+sed -i.bak 's#recipe/craftcms.php#recipe/symfony.php#' deploy.php
+recipe_checks Symfony
+
+rm -r bin src
+touch artisan
+sed -i.bak 's#recipe/symfony.php#recipe/laravel.php#' deploy.php
+recipe_checks Laravel
 
 if [ "$failed" -ne 0 ]; then
   printf '%s\n' "$tree"

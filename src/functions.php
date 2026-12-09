@@ -523,3 +523,169 @@ function targetProblem(string $target, string $hostBranch): ?string
         $hostBranch,
     );
 }
+
+/**
+ * Whether the production hold stops this deploy.
+ *
+ * A hold freezes normal deploys after an unhealthy release, but the fixes that end the incident must still get
+ * through: a security deploy (`-o lane=security`), the revert of the rejected release (`-o lane=revert`) and a
+ * human-approved fix forward (`-o override_hold=1`). None of them clears the hold; a human does that.
+ */
+function holdBlocksDeploy(bool $holdExists, string $lane, bool $overrideHold): bool
+{
+    if (! $holdExists || $overrideHold) {
+        return false;
+    }
+
+    return ! in_array($lane, ['security', 'revert'], true);
+}
+
+/**
+ * A `-o name=value` option as a string; empty when it was not passed.
+ */
+function optionString(string $name): string
+{
+    return has($name) ? trim((string) get($name)) : '';
+}
+
+/**
+ * A `-o name=value` option exactly as typed (the last one wins); empty when it was not passed.
+ *
+ * For free text (a hold reason): get() runs parse() on it, which throws on `{{...}}` or expands configuration into
+ * it, and Deployer's own option handling cuts a value at its second `=` and turns `1` or `true` into a bool.
+ */
+function rawOption(string $name): string
+{
+    $value = '';
+    foreach ((array) input()->getOption('option') as $option) {
+        $parts = explode('=', (string) $option, 2);
+        if (trim($parts[0]) === $name) {
+            $value = trim($parts[1] ?? '');
+        }
+    }
+
+    return $value;
+}
+
+/**
+ * Seconds a journal command or the read of the hold reason may take: neither is worth stalling a deploy for: without this, a journal path
+ * that blocks (a FIFO, a hung mount) holds the deploy for Deployer's default 300 seconds per command.
+ */
+const SIDE_IO_TIMEOUT = 15;
+
+/**
+ * Append one line to {{deploy_path}}/.dep/journal; false when that path exists but is no regular file (then nothing
+ * is written: appending to a FIFO or a device would block or go nowhere).
+ *
+ * The line travels base64-encoded, so neither run() (`{{...}}`) nor the shell (quotes) interprets it. A deploy
+ * writes its line after deploy:unlock, when the next deploy may be writing too; the line is far below the page size
+ * and base64 writes it with one write() to a file opened for appending, so two lines do not interleave.
+ */
+function appendJournal(array $line): bool
+{
+    $json = json_encode($line, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR) . "\n";
+
+    return run(
+        'mkdir -p {{deploy_path}}/.dep && j={{deploy_path}}/.dep/journal'
+        . ' && if [ -e "$j" ] && ! [ -f "$j" ]; then echo not-regular;'
+        . ' else printf %s ' . escapeshellarg(base64_encode($json)) . ' | base64 -d >> "$j"; fi',
+        timeout: SIDE_IO_TIMEOUT,
+    ) !== 'not-regular';
+}
+
+/**
+ * The last journal line of the current host, or null when there is none; a line that is no JSON object counts as
+ * none.
+ *
+ * @return array<string, mixed>|null
+ */
+function lastJournalLine(): ?array
+{
+    $line = json_decode(run('if [ -f {{deploy_path}}/.dep/journal ]; then tail -n 1 {{deploy_path}}/.dep/journal; fi', timeout: SIDE_IO_TIMEOUT), true);
+
+    return is_array($line) ? $line : null;
+}
+
+/**
+ * A warning with free text in it (a hold reason): Deployer's warning() runs parse() on its message, which throws on
+ * `{{...}}` and would expand configuration into it.
+ */
+function rawWarning(string $message): void
+{
+    output()->writeln(
+        '<fg=yellow;options=bold>warning</> <comment>' . \Symfony\Component\Console\Formatter\OutputFormatter::escape($message) . '</comment>',
+    );
+}
+
+/**
+ * An info line with free text in it; see rawWarning().
+ */
+function rawInfo(string $message): void
+{
+    output()->writeln('<fg=green;options=bold>info</> ' . \Symfony\Component\Console\Formatter\OutputFormatter::escape($message));
+}
+
+/**
+ * What failed, without the exception message: the class, and the exit code of a failed command. A message holds
+ * the command and its output, and with it whatever a project printed.
+ */
+function failureSummary(\Throwable $exception): string
+{
+    $summary = new \ReflectionClass($exception)->getShortName();
+    if ($exception instanceof \Deployer\Exception\RunException) {
+        $summary .= ', exit code ' . $exception->getExitCode();
+    }
+
+    return $summary;
+}
+
+function holdPath(): string
+{
+    return '{{deploy_path}}/shared/.dep/production-hold';
+}
+
+/**
+ * The refusal message when the production hold stops this deploy, or null when it may go on. Without a hold file it
+ * only runs one `test`, so a deploy without a hold cannot fail here on anything but the connection itself.
+ *
+ * The hold is the existence of the path; its content is only the reason shown. A reason that cannot be read (no
+ * regular file, no permission, a read that hangs, no JSON) is shown as empty: it neither lifts the hold nor stops
+ * the deploys that pass it.
+ */
+function holdRefusal(): ?string
+{
+    if (! test('[ -e ' . holdPath() . ' ]')) {
+        return null;
+    }
+
+    try {
+        $hold = json_decode(run('if [ -f ' . holdPath() . ' ]; then cat ' . holdPath() . ' 2>/dev/null; fi; true', timeout: SIDE_IO_TIMEOUT), true);
+    } catch (\Throwable) {
+        $hold = null;
+    }
+    $reason = is_array($hold) && is_scalar($hold['reason'] ?? null) ? (string) $hold['reason'] : '';
+    $lane = optionString('lane');
+    $override = in_array(optionString('override_hold'), ['1', 'true'], true);
+
+    if (! holdBlocksDeploy(true, $lane, $override)) {
+        rawWarning('Production hold is set (' . $reason . '); this deploy passes because of ' . ($override ? 'override_hold' : 'lane=' . $lane) . '. The hold stays.');
+        return null;
+    }
+
+    return 'Production hold is set: ' . $reason . "\n"
+        . 'Only -o lane=security, -o lane=revert or an approved -o override_hold=1 deploy passes. A human clears the hold with lameco:hold:clear.';
+}
+
+/**
+ * Run a task with its before() and after() hooks on the current host, as `dep <task>` would: invoke() runs the task
+ * alone, and it ignores a task's `->disable()` and host selection (`->select()`), which Deployer's own planning
+ * applies.
+ */
+function invokeWithHooks(string $taskName): void
+{
+    foreach (Deployer::get()->scriptManager->getTasks($taskName) as $task) {
+        if ($task->isEnabled() && \Deployer\Selector\Selector::apply($task->getSelector(), currentHost())) {
+            invoke($task->getName());
+        }
+    }
+}
