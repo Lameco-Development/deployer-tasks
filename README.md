@@ -7,7 +7,6 @@ A collection of common tasks for [Deployer](https://deployer.org/) to streamline
 - PHP 8.4 or higher
 - Deployer 7.0 or higher
 - MariaDB client tools (`mariadb` and `mariadb-dump`) on every host that runs the database tasks (`lameco:db_download`, `lameco:db_upload`, `lameco:sync`, `lameco:deactivate`) — both locally and on each remote host. The legacy `mysql` / `mysqldump` binaries are no longer invoked; see [Upgrading from 1.x](#upgrading-from-1x).
-- For the health journal on Craft CMS hosts: `{{bin/php}}` on the host (PHP 7.4 or later) with the PDO driver of the site's database, which Craft needs anyway.
 
 ## Installation
 
@@ -269,69 +268,56 @@ Warns that a Craft CMS project still stores Formie uploads in the webroot.
 
 ---
 
-### Health journal, rollback and production hold
+### Journal, rollback and production hold
 
-These tasks give the deploy workflow what it needs to judge a deploy and, when it is safe, to put the previous release back without git. Automatic rollback is meant for route W (weekly updates) only; route S and route-W releases with a security fix are never rolled back.
+Three small pieces for when a deploy turns out bad: a journal of deploys, a manual `lameco:rollback` that only switches code back when that is safe, and a production hold that stops normal deploys while someone looks. They work the same for every project type (Craft CMS, Symfony, Kunstmaan, Laravel).
 
-**Health journal.** On Craft CMS projects every `dep deploy` appends JSON events to `{{deploy_path}}/.dep/journal`:
+**Journal.** Every `dep deploy` appends one JSON line to `{{deploy_path}}/.dep/journal`, after the deploy or on failure:
 
-- after `deploy:update_code`, under the deploy lock (`lameco:journal:snapshot`): release, previous release, git revision, `composer.lock` hash, `lane`, security boundary, user, the log baseline and the DB state before migrations;
-- as the last step before `deploy:symlink` but one (`lameco:journal:measure`): the DB state again, after `craft:migrate/all`, `craft:project-config/apply` and every other hook before the switch;
-- right after `deploy:symlink` (`lameco:journal:published`), after the whole deploy (`lameco:journal:finished`) and on failure (`lameco:journal:failed`);
-- after a passing health check, when the deploy workflow runs `dep lameco:journal:healthy <host> -o release=<release>` for the release that check judged (`deploy_healthy`). This task fails loudly when it cannot record the verdict.
+```json
+{"event":"deploy","release":"42","sha":"3f2c…","at":"2026-12-09T05:12:03+01:00","lane":"","security":false,"migrations":"no","status":"success"}
+```
 
-Every event names the release that the snapshot read under the lock, so a deploy that overlaps after `deploy:unlock` cannot sign off another deploy's release. Appends and rotation (the journal is kept at 1,000 to 2,000 events, rotated in the snapshot) share a lock directory, `.dep/journal.lock`, so the finished event of the previous deploy cannot be lost to the next deploy's rotation. A run only removes a lock directory it still owns (an owner token in it), and taking over a stale one happens under a second lock (`journal.lock.takeover`) that checks the age again, so two runs that both find the same stale lock cannot both get in.
+`migrations` comes from the recipe's own migration step: `craft:migrate/all`, `craft:migrate/up` or `craft:up` (Craft CMS), `database:migrate` (Symfony, Kunstmaan) and `artisan:migrate` (Laravel). For the duration of that step `{{bin/php}}` is wrapped, so the step's output is read without changing the task, also when a project redefines it; the output is judged on the host and not stored. The value is:
 
-The DB state and the log baseline are measured on the host by a small PHP script (`src/host-probe.php`, run with `{{bin/php}}`, uploaded to `.dep/` once per version): the database credentials and log lines never pass through Deployer. The script prints only validated fields (printable ASCII, numbers, a hash) or a fixed failure code, and exception messages are never passed on. When the release has a `config/db.php`, that file and the release's `vendor/autoload.php` are evaluated in a child PHP process whose stdout and stderr go to `/dev/null`, so nothing they print reaches Deployer, also not through `fwrite(STDOUT, …)` or `fwrite(STDERR, …)`, from shutdown functions or after a crash; the child returns only the resolved connection over a separate pipe, which the script validates. That needs `proc_open` on the host's PHP; without it the state of such a project stays unmeasured. The script uses the connection Craft itself would use: the release's `.env`, `config/db.php` when present (with the release's autoloader, so `App::env()` works), then the `CRAFT_DB_*` overrides (`CRAFT_DB_URL`, `CRAFT_DB_DSN`, `CRAFT_DB_UNIX_SOCKET`, server, port, table prefix normalised as Craft does), and Craft 3's `DB_*` names when nothing else is configured. It reads, in one read-only transaction with a 5-second connect timeout and a 10-second statement limit: migration count and last name per track, Craft's `schemaVersion`, the `schemaVersion` of every plugin, a SHA-256 of all `projectconfig` rows, and a content watermark over `elements` (count, highest id, latest `dateUpdated`). Every measurement carries a DB identity: a SHA-256 of driver, host, port, unix socket, database (the real path for SQLite), schema and table prefix, never the user or password. Two measurements with different or missing identities count as a difference, so equal tables in another database are not mistaken for the same database. The log baseline holds the byte size and the error signatures (exception class plus file:line; HTTP exceptions with a 4xx code, or a recognisable 4xx class when the code is missing, are left out; any other HTTP exception counts) of the two newest `storage/logs/web-*.log` and `queue-*.log`, `phperrors.log`, and the PHP-FPM error log when `lameco_php_fpm_error_log` is set; no log text.
+- `yes`: the framework reported applied migrations;
+- `no`: it reported nothing to migrate, or the deploy has no migration step;
+- `unknown`: the step failed or did not finish, its output was not recognised, it did not run its command through `{{bin/php}}` (a no-op redefinition included), or the deploy runs another task with "migrat" in its name (a project's own migration task, which is not read).
 
-Each deploy gets a write verdict:
+`security` is true for `-o lane=security` and for `-o security_boundary=1` (a normal release that carries a security fix and must still be stopped by the hold). A rollback appends a line too (`"event":"rollback"`, from, to, failed steps). Writes go through a lock directory (`.dep/journal.lock`), and journal I/O never fails a deploy: a missing line only makes a later rollback across that release refuse. `dep lameco:journal:last <host>` prints the last line; Deployer's task lines are printed too, so take the line that starts with `{` (`... | grep '^{'`).
 
-- `yes`: the DB state differs after migrations and project config, including when the release reaches another database (another DB identity);
-- `unknown`: the state could not be measured (the first deploy on a host has no live release to measure through), a task outside `lameco_journal_allowed_tasks` ran in the deploy, the deploy did not finish (aborted before or after the switch), the release went live without a snapshot (`--start-from`), or its publication was not journaled;
-- `none`: none of the above.
+**lameco:rollback.** `dep lameco:rollback <host>` takes the deploy lock (and stops, leaving the lock alone, when another run holds it), picks Deployer's own rollback candidate (the newest release before the current one that is not marked `BAD_RELEASE`) or `-o rollback_to=<release>`, and runs Deployer's `rollback` without prompting. It refuses, with exit code 1 and the reason, in exactly two cases:
 
-Unknown counts as a write. `craft:gc` is not in the allowlist: it hard-deletes rows and runs every plugin's garbage collection handler, which the comparison does not see. A deploy that runs it, as the Craft recipe does, is therefore never rolled back automatically; a project that wants automatic rollback leaves `craft:gc` out of its `deploy` task (and runs it from cron). `craft:up` is allowed: it runs exactly the migrations and project config that the comparison measures.
+1. a deploy after the target (the one being rolled back, or a later attempt that stopped before its switch) applied database migrations, or whether it did is unknown: `migrations` is `yes` or `unknown`, or its journal line is missing;
+2. the target is older than a security deploy (`security: true`).
 
-What the journal does **not** see: rows that the bad release writes through web requests, cron or the queue outside `elements` (plugin tables, sessions, queue jobs), and element writes that leave count, highest id and latest `dateUpdated` unchanged. Element writes since publication are otherwise caught by the content watermark. Writes since publication can therefore not be fully excluded; whether `lameco:rollback` may run with that limit is an open owner decision, and until then it does (see *Not covered*).
+It also stops when the target is not an older release than the current one in Deployer's `.dep/releases_log`, is marked `BAD_RELEASE`, or no longer exists (`deploy:cleanup` keeps `keep_releases` releases: 3 on production, 1 on staging, so staging has no release to go back to).
 
-Journal I/O never fails a deploy: a missing event only makes the verdict `unknown` and keeps a rollback closed. `dep lameco:journal:last <host>` prints the last entry (a deploy or a rollback) as one JSON line, including `write` and `write_reasons`; Deployer's task lines are printed too, so take the line that starts with `{` (`... | grep '^{'`). Only the last 300 events are read. The journal is on by default for Craft CMS and off for other project types; turn it off with `set('lameco_health_journal', false)`. Add a project's own read-only tasks with `add('lameco_journal_allowed_tasks', ['app:warm_cache'])`, only with proof that they do not write.
+After the switch it restarts PHP-FPM and supervisor (`lameco:restart_php`, `lameco:restart_supervisor`) first, so no worker of the bad release refills a cache, then clears caches per project type:
 
-**lameco:rollback.** `dep lameco:rollback <host> -o rollback_from=<release>` takes the deploy lock (and stops, leaving it alone, when another run holds it) and refuses (exit code 1, with the reason) when:
+- Craft CMS: compiled templates and data caches (`craft clear-caches/compiled-templates`, `clear-caches/data`) and the Blitz cache when Blitz is installed;
+- Symfony and Kunstmaan: `bin/console cache:clear` (environment from the shared `.env`, as the recipe);
+- Laravel: `artisan optimize:clear`;
 
-- `rollback_from` is missing, or that release is no longer the active one;
-- the last journal entry is not the deploy of that release (for example after an earlier rollback);
-- that deploy had a write verdict of `yes` or `unknown`, the DB state or the content watermark changed since publication, or either cannot be measured now;
-- the previous release has no finished and published deploy in the journal, has no `deploy_healthy` verdict (`lameco:journal:healthy`), was rolled back before, is marked `BAD_RELEASE` or no longer exists;
-- a release created after the previous one (in `releases/` or in Deployer's `.dep/releases_log`) has no deploy attempt in the journal, also when it started after the bad release and stopped before its switch: a run the journal never saw may have migrated. Releases are ordered by their place in the releases log (a project's own numeric `release_name` need not ascend); only without a releases log by number. A release whose order is unknown (not in the log while there is one, or a name without a log) is refused as well;
-- the DB state after the previous release's deploy differs from the state the bad deploy started on (a migration over SSH, a failed deploy attempt that migrated before it stopped, another database), or any deploy attempt in between had a write verdict other than `none`;
-- the previous release is older than a journaled security boundary, including when the release being rolled back is itself one.
+and runs `crontab:sync` with its hooks (a project's own cron jobs included). Once the switch is confirmed, every step runs even when an earlier one fails; the task then exits non-zero and names the failed steps with their exit code only. The hold does not stop a rollback, and a rollback leaves the hold in place.
 
-Otherwise it switches `current` to the previous release with Deployer's `rollback` (no prompt; the bad release gets `BAD_RELEASE`), restarts PHP-FPM and supervisor (`lameco:restart_php`, `lameco:restart_supervisor`) so no worker of the bad release refills a cache, clears Craft's compiled templates and data caches and, when installed, the Blitz cache, runs `crontab:sync` with its hooks (a project's own cron jobs included), journals the rollback and releases the lock. Once the switch is confirmed, every step runs even when Deployer's marking or an earlier step fails; the task then exits non-zero with the failures, named by exception class and exit code only (a command's output can hold whatever the project printed). The hold does not stop a rollback, and a rollback leaves the hold in place.
+What it does **not** do:
 
-**Until the deploy workflow calls `lameco:journal:healthy`, every rollback is refused.** No release is known to be healthy without that verdict; this is fail-closed by design. The workflow side (L2b) records the verdict after a passing health check, for exactly the release it checked.
+- no database rollback. A deploy that migrated goes back with a revert PR and a new deploy (`-o lane=revert`), and a database restore when the migrations cannot stay;
+- nothing automatic. A human runs `lameco:rollback`, for example after the deploy workflow set the hold and reported an unhealthy deploy;
+- no check of what the bad release wrote through web requests, cron or the queue since it went live, and no `craft project-config/apply` changes: only the migration step counts.
 
-`deploy:cleanup` never removes the previous release of the deploy that just ran (`lameco:journal:protect`), so on staging (`keep_releases` 1) two releases remain on disk instead of one.
+**Production hold.** `dep lameco:hold:set <host> -o hold_reason="..."` writes `{{deploy_path}}/shared/.dep/production-hold`; `dep lameco:hold:clear <host>` removes it. Both take the publication lock (`shared/.dep/production-hold.lock`) and replace the file atomically. While the hold exists, `lameco:hold:check` (right after `deploy:lock`, before a release is created) stops a normal deploy and releases the deploy lock, and `lameco:hold:recheck` (right before `deploy:symlink`) stops a deploy for which the hold was set halfway: that release is not published and the attempt is journaled as failed. `lameco:hold:recheck` takes the publication lock and keeps it through `deploy:symlink` (`lameco:hold:release` frees it right after the switch, or on failure), so a hold is either seen by that check or set after the switch; `lameco:hold:set` waits up to 30 seconds for it. A lock older than five minutes is left over from a killed run and is taken over, by one run only. A project's own `before('deploy:symlink', …)` hook runs while the publication lock is held: when it takes longer than 30 seconds, a `lameco:hold:set` at that moment fails with exit code 75.
 
-**Security boundary.** A deploy with `-o lane=security` (route S) or `-o security_boundary=1` is journaled as a security boundary (`security: true`); `lameco:rollback` never goes back past one. The workflow passes `-o security_boundary=1` for a route-W release that carries a new security fix: unlike `lane=security`, that option does not let the deploy pass the hold.
-
-**Production hold.** `dep lameco:hold:set <host> -o hold_reason="..."` writes `{{deploy_path}}/shared/.dep/production-hold`; `dep lameco:hold:clear <host>` removes it. Both take the publication lock (`shared/.dep/production-hold.lock`) and replace the file atomically. While the hold exists, `lameco:hold:check` (right after `deploy:lock`, before a release is created) stops a normal deploy and releases the deploy lock, and `lameco:hold:recheck` (right before `deploy:symlink`) stops a deploy for which the hold was set halfway: that release is not published and the attempt is journaled as failed. `lameco:hold:recheck` takes the publication lock and keeps it through `deploy:symlink` (`lameco:hold:release` frees it right after the switch, or on failure), so a hold is either seen by that check or set after the switch; `lameco:hold:set` waits up to 30 seconds for it. A lock older than five minutes is left over from a killed run and is taken over, by one run only (see the journal lock above). A project's own `before('deploy:symlink', …)` hook, added in its `deploy.php` after this package, runs while the publication lock is held: when it takes longer than 30 seconds, a `lameco:hold:set` at that moment fails with exit code 75.
-
-A deploy refused by `lameco:hold:recheck` fails, so Deployer runs the `deploy:failed` hooks. The deploy lock is released there, once: by the project's own `after('deploy:failed', 'deploy:unlock')` when it has one, otherwise by `lameco:hold:unlock_refused`. `lameco:hold:recheck` does not remove it itself, because another run could take the lock in between and the project's `deploy:unlock` would then remove that run's lock. These deploys pass and leave the hold in place:
+A deploy refused by `lameco:hold:recheck` fails, so Deployer runs the `deploy:failed` hooks; the deploy lock is released by the project's own `deploy:unlock` hook when it has one, and otherwise by `lameco:hold:unlock_refused`. These deploys pass the hold, which stays set:
 
 - `-o lane=security`: a security update;
 - `-o lane=revert`: the revert of the rejected release;
-- `-o override_hold=1`: a fix forward that a human approved in the workflow.
+- `-o override_hold=1`: a fix forward that a human approved.
 
-`lameco:rollback`, `lameco:journal:last`, `lameco:journal:healthy` and the hold tasks themselves do not check the hold. The hold check works on every project, with or without the journal.
+**Defaults.** Journal and hold are on for every project type. Existing `deploy.php` files need no change on Deployer 7 or 8: the hold does nothing until a hold file exists, and the journal adds one line per deploy and never fails it. The one change inside a deploy is the `{{bin/php}}` wrapper around the migration step; it keeps the command's arguments, stdout (printed when the command ends, also with `-v`) and exit code, and is skipped (result `unknown`) when `{{bin/php}}` is more than a plain command. Turn the journal off with `set('lameco_journal', false)`; every rollback across a deploy without a journal line is then refused.
 
-**Not covered.**
-
-- Deployer releases its lock in `deploy:unlock`, before `deploy:cleanup` and the success hooks; a deploy that starts in that window overlaps with the end of the previous one. The journal binds its events to the release of its own snapshot and serialises its own writes, so the verdicts stay correct, but the overlap itself is Deployer's. Deployer's `deploy:lock` itself is not atomic (test, then write).
-- The DB measurement follows `.env`, `config/db.php` and the `CRAFT_DB_*`/`DB_*` variables, but not a `db` component configured in `config/app.php` or `config/app.console.php`, and not a PostgreSQL `search_path` (`CRAFT_DB_SCHEMA`) that Craft sets when it connects. It does not boot Craft. Such a site is protected only when the measurement then fails (wrong or missing tables give `unknown`); if the probe reaches another database with Craft's tables, the comparison is about that database.
-- **Owner decision pending: rollback with writes since publication not fully excluded.** `lameco:rollback` switches back when the measured DB state and the content watermark are unchanged, although writes outside `elements` (plugin tables, sessions, queue) cannot be seen. Whether rollback should be allowed at all under that limit is not decided; until it is, the current behaviour stays.
-- A takeover lock (`….takeover`) left by a run killed in the milliseconds of its takeover is removed after five minutes; two runs that both remove such a guard at the same moment could still both take over the stale lock behind it.
-- **Owner decision pending: `craft:gc` in the Craft recipe.** The recipe's `deploy` runs `craft:gc`, which is outside the allowlist, so on a project with the default recipe every deploy is `unknown` and `lameco:rollback` always refuses: only the hold and the notification remain. Automatic rollback works only on projects that take `craft:gc` out of their `deploy` (and run it from cron). Whether to do that across the sites is not decided.
-- A `GracefulShutdownException` in `lameco:hold:check` releases the deploy lock on its own host only; with several hosts, the others keep theirs.
+**Not covered.** Deployer releases its lock in `deploy:unlock`, before `deploy:cleanup` and the success hooks, so a deploy that starts in that window overlaps with the end of the previous one, and `deploy:lock` itself is not atomic (test, then write). A `GracefulShutdownException` in `lameco:hold:check` releases the deploy lock on its own host only; with several hosts, the others keep theirs.
 
 ---
 
@@ -350,10 +336,7 @@ A deploy refused by `lameco:hold:recheck` fails, so Deployer runs the `deploy:fa
 - `lameco_restart_supervisor`: Enable/disable supervisor restart (default: true)
 - `lameco_supervisor_configs`: Supervisor config files (default: `[get('http_user') . '.conf']`)
 - `lameco_stub_release`: Map onder `releases/` voor de stub-release van `lameco:prepare_current` (standaard: `stub`)
-- `lameco_health_journal`: Keep the health journal (default: true for Craft CMS, false otherwise)
-- `lameco_journal_log_files`: Log file patterns for the log baseline (default: `web-*.log`, `queue-*.log` and `phperrors.log` in `shared/storage/logs`)
-- `lameco_php_fpm_error_log`: Absolute path of the PHP-FPM error log for the log baseline (default: empty, not recorded)
-- `lameco_journal_allowed_tasks`: Deploy tasks that do not make the write verdict `unknown` (names or `fnmatch()` patterns)
+- `lameco_journal`: Keep the deploy journal that `lameco:rollback` decides from (default: true)
 - `http_user`: User running PHP-FPM or supervisor
 
 ## Task Dependencies
@@ -368,7 +351,7 @@ A deploy refused by `lameco:hold:recheck` fails, so Deployer runs the `deploy:fa
 - `lameco:restart_php` and `lameco:restart_supervisor` run after `deploy:symlink`, before `deploy:cleanup`
 - `crontab:sync` and `lameco:update_htpasswd` run after `deploy:success`
 - `lameco:hold:check` runs after `deploy:lock`, `lameco:hold:recheck` last before `deploy:symlink`, and `lameco:hold:release` first after `deploy:symlink` (and after `deploy:failed`)
-- `lameco:journal:snapshot` runs after `deploy:update_code`, `lameco:journal:measure` before `deploy:symlink` (just before `lameco:hold:recheck`), `lameco:journal:published` right after `lameco:hold:release` after `deploy:symlink`, `lameco:journal:protect` before `deploy:cleanup`, `lameco:journal:finished` after `deploy` and `lameco:journal:failed` after `deploy:failed`
+- `lameco:journal:begin` runs after `deploy:release`, `lameco:migrations:capture` and `lameco:migrations:record` right before and after each migration step, `lameco:journal:deploy` after `deploy` and `lameco:journal:failed` after `deploy:failed`
 
 ## Usage
 
