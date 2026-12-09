@@ -25,6 +25,10 @@ jobs:
       - name: Install dependencies
         run: composer install --prefer-dist --no-interaction --no-progress
 
+      - name: Mutex diagnosis (temporary)
+        continue-on-error: true
+        run: bash .ci-debug/mutex.sh
+
       - name: PHPUnit
         run: vendor/bin/phpunit
 
