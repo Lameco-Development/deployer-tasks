@@ -10,6 +10,11 @@ permissions:
 jobs:
   tests:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The locked Deployer 8, and the oldest Deployer 7 line the projects still run.
+        deployer: ["locked", "7.5.12"]
     # The journal, rollback and hold end-to-end test runs some 40 real deploys of the Craft, Symfony and Laravel
     # recipes, of about 7 seconds each.
     timeout-minutes: 20
@@ -24,6 +29,12 @@ jobs:
 
       - name: Install dependencies
         run: composer install --prefer-dist --no-interaction --no-progress
+
+      - name: Install Deployer ${{ matrix.deployer }}
+        if: matrix.deployer != 'locked'
+        env:
+          DEPLOYER_VERSION: ${{ matrix.deployer }}
+        run: composer update deployer/deployer --with "deployer/deployer:$DEPLOYER_VERSION" --prefer-dist --no-interaction --no-progress
 
       - name: PHPUnit
         run: vendor/bin/phpunit
