@@ -573,8 +573,9 @@ function isSecurityBoundary(string $lane, string $securityBoundaryOption): bool
 }
 
 /**
- * The deploy tasks whose output tells whether migrations were applied, per project type: the recipes' own
- * migration steps (and `craft:up`, which runs migrate/all and project-config/apply).
+ * The recipes' own migration steps per project type (and `craft:up`, which runs migrate/all and
+ * project-config/apply). They read their migrations from migrationDirectories(), so a deploy that runs one of them,
+ * also as a project's redefinition, is judged by the migration files it ships.
  *
  * @return list<string>
  */
@@ -595,14 +596,15 @@ function migrationTasks(string $projectType): array
 const NON_DATABASE_MIGRATION_TASKS = ['formie_uploads:migrate'];
 
 /**
- * The tasks among $taskNames that look like a migration step (their name contains "migrat") but whose result is
- * not captured: not one of the recipe's own steps, not lameco's capture tasks and not a known non-database task.
- * Each makes the deploy's migration result `unknown`, so a rollback across it is refused.
+ * The tasks among $taskNames that look like a migration step (their name contains "migrat") but are not one of
+ * the recipe's own steps, not lameco's detection and not a known non-database task. They may read migrations from
+ * a directory migrationDirectories() does not list, so each makes the deploy's migration result `unknown`, and a
+ * rollback across it is refused.
  *
  * @param list<string> $taskNames
  * @return list<string>
  */
-function uncapturedMigrationTasks(array $taskNames, string $projectType): array
+function unknownMigrationTasks(array $taskNames, string $projectType): array
 {
     return array_values(array_filter(
         $taskNames,
@@ -614,74 +616,51 @@ function uncapturedMigrationTasks(array $taskNames, string $projectType): array
 }
 
 /**
- * Extended regular expressions for the output of a migration step: `yes` when migrations were applied, `no` when
- * there was nothing to apply. Taken from the frameworks' own messages: Craft's MigrateController (migrate/all,
- * migrate/up), Doctrine Migrations' MigrateCommand and DbalMigrator, Laravel's Migrator.
+ * Where each project type keeps its migration files, relative to the release, as shell globs; only the `*.php`
+ * files directly inside count. Craft: content migrations, and those of Craft and its plugins (`src/migrations`,
+ * also in a monorepo package such as Freeform's). Symfony and Kunstmaan: Doctrine Migrations in the project
+ * (`migrations`, older `src/Migrations`, Symfony 3 `app/DoctrineMigrations`) and in bundles. Laravel: the project's
+ * and packages' `database/migrations`, and packages that keep them at their root.
  *
- * @return array{yes: string, no: string}|null
+ * @return list<string>|null
  */
-function migrationOutputPatterns(string $projectType): ?array
+function migrationDirectories(string $projectType): ?array
 {
     return match ($projectType) {
-        'craftcms' => [
-            'yes' => '[0-9]+ migrations? (was|were) applied|Migrated up successfully',
-            'no' => 'No new migrations found',
-        ],
-        'symfony', 'kunstmaan' => [
-            'yes' => 'Successfully migrated',
-            'no' => 'Already at the (latest|current) version|You are already at version|No migrations to execute|there are no registered migrations',
-        ],
-        'laravel' => [
-            'yes' => 'Running migrations|Migrated:',
-            'no' => 'Nothing to migrate',
-        ],
+        'craftcms' => ['migrations', 'vendor/*/*/migrations', 'vendor/*/*/src/migrations', 'vendor/*/*/packages/*/src/migrations'],
+        'symfony', 'kunstmaan' => ['migrations', 'src/Migrations', 'app/DoctrineMigrations', 'vendor/*/*/migrations', 'vendor/*/*/src/Migrations'],
+        'laravel' => ['database/migrations', 'vendor/*/*/database/migrations', 'vendor/*/*/migrations'],
         default => null,
     };
 }
 
 /**
- * Marker line the capture wrapper writes before each captured command's output.
+ * A shell command that prints whether the new release brings migrations the live one did not have: `yes` when the
+ * release at $releasePath contains a migration file (by relative path) that the release at $currentPath does not,
+ * `no` when it contains none, `unknown` when the comparison cannot be made (no live release yet, the live release
+ * is the new one, a migration directory cannot be read, or the project type is not known). It reads file names
+ * only: no database, no project output, and it writes nothing. Both paths are shell words, so `~` expands.
+ *
+ * A new migration file counts even when it turns out to be a no-op (fail-closed); a removed one does not, as it
+ * cannot run.
  */
-const MIGRATION_CAPTURE_MARKER = 'lameco-captured-command';
-
-/**
- * `{{bin/php}}` for the duration of a migration step: runs $php with the same arguments, exit code and stdout, and
- * appends the stdout to $captureFile (mode 600). All three recipes run their migration command through
- * `{{bin/php}}` (`{{bin/console}}` and `{{bin/artisan}}` included), also when a project redefines the task, so this
- * reads the step's own output without changing the task. Null when $php is more than words of a command (shell
- * syntax would break inside the wrapper); the step's result then stays unknown.
- */
-function migrationCaptureCommand(string $php, string $captureFile): ?string
+function migrationDetectionCommand(string $projectType, string $currentPath, string $releasePath): string
 {
-    if (! preg_match('#^[A-Za-z0-9_./=:+-]+( [A-Za-z0-9_./=:+-]+)*$#', $php)) {
-        return null;
+    $directories = migrationDirectories($projectType);
+    if ($directories === null) {
+        return 'echo unknown';
     }
 
-    $script = 'umask 077; f=$1; shift; o=$(env "$@"); s=$?; '
-        . 'printf "%s\n%s\n" ' . MIGRATION_CAPTURE_MARKER . ' "$o" >> "$f"; printf "%s\n" "$o"; exit $s';
-
-    return 'sh -c ' . escapeshellarg($script) . ' lameco-capture ' . escapeshellarg($captureFile) . ' ' . $php;
-}
-
-/**
- * A shell command that prints `yes`, `no` or `unknown` for the captured output of a migration step and removes the
- * capture. The output is judged on the host, so nothing a migration printed passes through Deployer twice.
- * Unknown: nothing was captured (the step did not run its command through `{{bin/php}}`), or the output matches
- * neither pattern.
- */
-function migrationOutcomeCommand(string $projectType, string $captureFile): string
-{
-    $file = escapeshellarg($captureFile);
-    $patterns = migrationOutputPatterns($projectType);
-    if ($patterns === null) {
-        return 'rm -f ' . $file . '; echo unknown';
-    }
-
-    return 'f=' . $file . '; '
-        . 'if ! grep -qx ' . MIGRATION_CAPTURE_MARKER . ' "$f" 2>/dev/null; then echo unknown; '
-        . 'elif grep -Eq ' . escapeshellarg($patterns['yes']) . ' "$f"; then echo yes; '
-        . 'elif grep -Eq ' . escapeshellarg($patterns['no']) . ' "$f"; then echo no; '
-        . 'else echo unknown; fi; rm -f "$f"';
+    // lameco_new DIR OTHER prints the migration files in DIR that OTHER lacks, and fails on a directory it cannot
+    // read. A subshell function, so its cd stays inside.
+    return 'lameco_new() ( cd "$1" || exit 1; '
+        . 'for d in ' . implode(' ', $directories) . '; do '
+        . '[ -d "$d" ] || continue; { [ -r "$d" ] && [ -x "$d" ]; } || exit 1; '
+        . 'for f in "$d"/*.php; do [ -f "$f" ] || continue; [ -e "$2/$f" ] || echo "$f"; done; '
+        . 'done ); '
+        . 'if ! p=$(cd ' . $currentPath . ' 2>/dev/null && pwd -P) || ! n=$(cd ' . $releasePath . ' 2>/dev/null && pwd -P) || [ "$p" = "$n" ]; then echo unknown; '
+        . 'elif ! lameco_new "$p" "$n" > /dev/null || ! r=$(lameco_new "$n" "$p"); then echo unknown; '
+        . 'elif [ -n "$r" ]; then echo yes; else echo no; fi';
 }
 
 /**
@@ -699,10 +678,56 @@ function combineMigrations(string $a, string $b): string
 }
 
 /**
+ * Whether $release was live on this host according to the journal: a deploy of it got past deploy:symlink
+ * (`published`, or `status` success), or a rollback went to it. A release that never got published (a deploy that
+ * stopped before its switch) never ran against this database, so it is never a rollback target.
+ *
+ * @param list<array<string, mixed>> $journal
+ */
+function wasLive(array $journal, string $release): bool
+{
+    foreach ($journal as $line) {
+        $event = $line['event'] ?? null;
+        if ($event === 'deploy' && (string) ($line['release'] ?? '') === $release
+            && (($line['published'] ?? false) === true || ($line['status'] ?? null) === 'success')) {
+            return true;
+        }
+        if ($event === 'rollback' && (string) ($line['to'] ?? '') === $release) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+/**
+ * The releases `lameco:rollback` may pick when no target is given, newest first: those before $current in
+ * Deployer's .dep/releases_log that were live (wasLive()). Replaces Deployer's own rollback_candidate, which takes
+ * the newest older release directory, also one whose deploy stopped before the switch.
+ *
+ * @param list<array<string, mixed>> $journal
+ * @param list<string>               $releasesLogged
+ * @return list<string>
+ */
+function rollbackCandidates(array $journal, array $releasesLogged, string $current): array
+{
+    $currentAt = array_search($current, $releasesLogged, true);
+    if ($currentAt === false) {
+        return [];
+    }
+
+    return array_values(array_filter(
+        array_reverse(array_slice($releasesLogged, 0, $currentAt)),
+        fn (string $release): bool => wasLive($journal, $release),
+    ));
+}
+
+/**
  * Why `lameco:rollback` must not switch from $current to $target, or null when it may.
  *
- * A rollback puts old code on the database as it is now, so every deploy after the target (the one being rolled
- * back, and any later attempt that stopped before its switch) must be journaled without migrations; a missing
+ * The target must have been live before (wasLive()). A rollback puts old code on the database as it is now, so
+ * every deploy after the target (the one being rolled back, and any later attempt that stopped before its switch)
+ * must be journaled without migrations; a missing
  * entry or an undetermined result counts as migrations. A security deploy after the target would be undone by
  * the switch, so it refuses as well.
  *
@@ -715,6 +740,9 @@ function rollbackRefusal(array $journal, array $releasesLogged, string $current,
     $currentAt = array_search($current, $releasesLogged, true);
     if ($targetAt === false || $currentAt === false || $targetAt >= $currentAt) {
         return 'release ' . $target . ' is not a release older than the current release ' . $current . ' in .dep/releases_log.';
+    }
+    if (! wasLive($journal, $target)) {
+        return 'release ' . $target . ' was never live according to the journal (its deploy stopped before the switch, or was not journaled).';
     }
 
     $deploys = [];
@@ -920,6 +948,14 @@ function holdLockPath(): string
 }
 
 /**
+ * Releases the publication mutex lameco:rollback took with $token, if it still holds it.
+ */
+function releaseRollbackMutex(string $token): void
+{
+    run('l=' . holdLockPath() . '; t=' . escapeshellarg($token) . '; ' . releaseMutexCommand());
+}
+
+/**
  * A shell command that runs $command (with `$d` set to shared/.dep) under the publication mutex.
  */
 function holdMutation(string $command): string
@@ -928,11 +964,14 @@ function holdMutation(string $command): string
 }
 
 /**
- * Run a task with its before() and after() hooks, as `dep <task>` would; invoke() runs the task alone.
+ * Run a task with its before() and after() hooks on the current host, as `dep <task>` would: invoke() runs the task
+ * alone, and it ignores a task's host selection (`->select()`), which Deployer's own planning applies.
  */
 function invokeWithHooks(string $taskName): void
 {
     foreach (Deployer::get()->scriptManager->getTasks($taskName) as $task) {
-        invoke($task->getName());
+        if (\Deployer\Selector\Selector::apply($task->getSelector(), currentHost())) {
+            invoke($task->getName());
+        }
     }
 }

@@ -49,7 +49,17 @@ before "the hold is checked again right before the switch" lameco:hold:recheck d
 before "the publication mutex is released right after the switch" lameco:hold:release lameco:restart_php
 before "the deploy is journaled after crontab:sync" crontab:sync lameco:journal:deploy
 
-# The migration step of each recipe is captured; the Symfony one runs before the last hold check.
+before "the release counts as published right after the switch" deploy:symlink lameco:journal:published
+before "the release counts as published before anything else after the switch" lameco:journal:published lameco:hold:release
+
+# Each recipe: the migration files are compared after composer install, before the last hold check (outside the
+# publication mutex) and while current still points at the live release.
+recipe_checks() { # recipe name
+  tree="$("$dep" tree deploy 2>&1)"
+  before "$1: migrations are detected after composer install" deploy:vendors lameco:migrations:detect
+  before "$1: migrations are detected before the last hold check" lameco:migrations:detect lameco:hold:recheck
+  before "$1: migrations are detected before the switch" lameco:migrations:detect deploy:symlink
+}
 cat > deploy.php << PHP
 <?php
 namespace Deployer;
@@ -57,26 +67,18 @@ require 'recipe/craftcms.php';
 require '$root/src/tasks.php';
 localhost('staging');
 PHP
-tree="$("$dep" tree deploy 2>&1)"
-before "Craft: the capture starts before the migrations" lameco:migrations:capture craft:migrate/all
-before "Craft: the result is recorded after the migrations" craft:migrate/all lameco:migrations:record
-before "Craft: the result is recorded before the project config" lameco:migrations:record craft:project-config/apply
+recipe_checks Craft
 
 rm craft
 mkdir -p bin src
 touch bin/console src/Kernel.php
 sed -i.bak 's#recipe/craftcms.php#recipe/symfony.php#' deploy.php
-tree="$("$dep" tree deploy 2>&1)"
-before "Symfony: the capture starts before the migrations" lameco:migrations:capture database:migrate
-before "Symfony: the result is recorded after the migrations" database:migrate lameco:migrations:record
-before "Symfony: the migrations run before the last hold check" lameco:migrations:record lameco:hold:recheck
+recipe_checks Symfony
 
 rm -r bin src
 touch artisan
 sed -i.bak 's#recipe/symfony.php#recipe/laravel.php#' deploy.php
-tree="$("$dep" tree deploy 2>&1)"
-before "Laravel: the capture starts before the migrations" lameco:migrations:capture artisan:migrate
-before "Laravel: the result is recorded after the migrations" artisan:migrate lameco:migrations:record
+recipe_checks Laravel
 
 if [ "$failed" -ne 0 ]; then
   printf '%s\n' "$tree"

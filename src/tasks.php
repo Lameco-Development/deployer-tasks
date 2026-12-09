@@ -1091,45 +1091,26 @@ task('lameco:journal:begin', function (): void {
     }
 });
 
-// Runs right before each migration step (as its last before-hook) and swaps {{bin/php}} for the capture wrapper;
-// lameco:migrations:record swaps it back right after the step. A step that fails leaves the flag set, so the
-// deploy's journal line says "unknown".
-desc('Capture the output of the migration step that follows');
-task('lameco:migrations:capture', function (): void {
+// Static: compares the migration files of the new release with those of the live one (see
+// migrationDetectionCommand()), so no task runs differently. Runs right before the switch, after composer install,
+// while {{current_path}} still points at the live release. A deploy that stops before this step keeps "unknown".
+desc('Detect whether this release brings migrations the live release did not have');
+task('lameco:migrations:detect', function (): void {
     if (! get('lameco_journal')) {
         return;
     }
-    set('lameco_migration_running', true);
     try {
-        $php = (string) get('bin/php');
-        $wrapper = migrationCaptureCommand($php, parse('{{deploy_path}}/.dep/migration-output'));
-        if ($wrapper === null) {
-            rawWarning('Journal: {{bin/php}} is no plain command, so the migration step is not captured; its result is "unknown".');
-            return;
-        }
-        run('mkdir -p {{deploy_path}}/.dep && rm -f {{deploy_path}}/.dep/migration-output');
-        set('lameco_bin_php', $php);
-        set('bin/php', $wrapper);
+        $outcome = trim(run(migrationDetectionCommand(get('lameco_project_type'), '{{current_path}}', '{{release_path}}')));
     } catch (\Throwable $exception) {
-        rawWarning('Journal: the migration step is not captured (' . failureSummary($exception) . '); its result is "unknown".');
-    }
-});
-
-desc('Record whether the migration step applied migrations');
-task('lameco:migrations:record', function (): void {
-    if (! get('lameco_migration_running', false)) {
-        return;
-    }
-    if (has('lameco_bin_php')) {
-        set('bin/php', get('lameco_bin_php'));
-    }
-    try {
-        $outcome = trim(run(migrationOutcomeCommand(get('lameco_project_type'), parse('{{deploy_path}}/.dep/migration-output'))));
-    } catch (\Throwable) {
+        rawWarning('Journal: migrations not determined (' . failureSummary($exception) . '); the result is "unknown".');
         $outcome = 'unknown';
     }
-    set('lameco_migrations', combineMigrations(get('lameco_migrations', 'no'), $outcome));
-    set('lameco_migration_running', false);
+    set('lameco_migrations', in_array($outcome, ['yes', 'no'], true) ? $outcome : 'unknown');
+});
+
+desc('Remember that this deploy published its release');
+task('lameco:journal:published', function (): void {
+    set('lameco_published', true);
 });
 
 // One line per deploy, written last (after the whole deploy, or on failure). Journal I/O never fails a deploy: a
@@ -1141,14 +1122,9 @@ task('lameco:journal:deploy', function (): void {
     }
     try {
         $release = (string) get('lameco_journal_release');
-        $migrations = get('lameco_migrations', 'no');
-        if (get('lameco_migration_running', false)) {
-            // The step started but did not finish: it may have applied some migrations before it failed.
-            $migrations = 'unknown';
-        }
-        // A migration step that is not one of the recipe's (a project's own task, defined after this file) ran
-        // without a captured result.
-        if (uncapturedMigrationTasks(deployTaskNames(), get('lameco_project_type')) !== []) {
+        $migrations = get('lameco_migrations', 'unknown');
+        // A project's own migration task may read migrations from a directory the detection does not look at.
+        if (unknownMigrationTasks(deployTaskNames(), get('lameco_project_type')) !== []) {
             $migrations = combineMigrations($migrations, 'unknown');
         }
         $lane = optionString('lane');
@@ -1161,6 +1137,7 @@ task('lameco:journal:deploy', function (): void {
             'security' => isSecurityBoundary($lane, optionString('security_boundary')),
             'migrations' => $migrations,
             'status' => get('lameco_journal_failed', false) ? 'failed' : 'success',
+            'published' => get('lameco_published', false),
         ]);
     } catch (\Throwable $exception) {
         rawWarning('Journal: this deploy was not recorded (' . failureSummary($exception) . '); a rollback across it is refused.');
@@ -1169,11 +1146,6 @@ task('lameco:journal:deploy', function (): void {
 
 desc('Journal this deploy as failed');
 task('lameco:journal:failed', function (): void {
-    // A migration step that failed left its capture wrapper in place; the project's own failure hooks run after
-    // this one and get the real {{bin/php}} back.
-    if (has('lameco_bin_php')) {
-        set('bin/php', get('lameco_bin_php'));
-    }
     set('lameco_journal_failed', true);
     invoke('lameco:journal:deploy');
 });
@@ -1193,18 +1165,45 @@ task('lameco:rollback', function (): void {
     invoke('deploy:lock');
 
     $problems = [];
+    $target = '';
+    $mutexToken = null;
     try {
+        // Deployer's deploy:lock tests for the lock file, then writes it, so two runs can both get past it. The
+        // publication mutex is taken atomically (noclobber), and a deploy holds it from its last hold check through
+        // deploy:symlink: a deploy cannot publish while the rollback reads its evidence and switches, and the
+        // rollback does not switch while a deploy publishes.
+        $token = bin2hex(random_bytes(8));
+        try {
+            run('mkdir -p {{deploy_path}}/shared/.dep && { ' . acquireMutexCommand(holdLockPath(), $token) . '}');
+        } catch (\Throwable $exception) {
+            throw new GracefulShutdownException('lameco:rollback refused: another run holds the publication lock (' . failureSummary($exception) . ').');
+        }
+        $mutexToken = $token;
+
         $current = basename(run('readlink {{current_path}}'));
+        $journal = readJournal();
+        $releasesLogged = array_values(array_map(
+            fn (array $entry): string => (string) ($entry['release_name'] ?? ''),
+            array_filter(get('releases_log'), is_array(...)),
+        ));
+        $isReleaseName = fn (string $name): bool => preg_match('/^[A-Za-z0-9._-]+$/', $name) === 1 && $name !== '.' && $name !== '..';
+
         $target = optionString('rollback_to');
         if ($target === '') {
-            try {
-                // Deployer's own choice: the newest release before the current one that is not BAD_RELEASE.
-                $target = (string) get('rollback_candidate');
-            } catch (\Throwable) {
-                throw new GracefulShutdownException('lameco:rollback refused: there is no earlier release that is not marked BAD_RELEASE.');
+            // Not Deployer's rollback_candidate: that takes any older release directory, also one whose deploy
+            // stopped before the switch. The newest release that was live, still exists and is not BAD_RELEASE.
+            foreach (rollbackCandidates($journal, $releasesLogged, $current) as $candidate) {
+                if ($isReleaseName($candidate)
+                    && test('[ -d {{deploy_path}}/releases/' . $candidate . ' ] && [ ! -f {{deploy_path}}/releases/' . $candidate . '/BAD_RELEASE ]')) {
+                    $target = $candidate;
+                    break;
+                }
+            }
+            if ($target === '') {
+                throw new GracefulShutdownException('lameco:rollback refused: there is no earlier release that was live, still exists and is not marked BAD_RELEASE.');
             }
         }
-        if (! preg_match('/^[A-Za-z0-9._-]+$/', $target) || $target === '.' || $target === '..') {
+        if (! $isReleaseName($target)) {
             throw new GracefulShutdownException('lameco:rollback refused: "' . $target . '" is no release name.');
         }
         if (! test('[ -d {{deploy_path}}/releases/' . $target . ' ]')) {
@@ -1213,11 +1212,7 @@ task('lameco:rollback', function (): void {
         if (test('[ -f {{deploy_path}}/releases/' . $target . '/BAD_RELEASE ]')) {
             throw new GracefulShutdownException('lameco:rollback refused: release ' . $target . ' is marked BAD_RELEASE.');
         }
-        $releasesLogged = array_values(array_map(
-            fn (array $entry): string => (string) ($entry['release_name'] ?? ''),
-            array_filter(get('releases_log'), is_array(...)),
-        ));
-        $refusal = rollbackRefusal(readJournal(), $releasesLogged, $current, $target);
+        $refusal = rollbackRefusal($journal, $releasesLogged, $current, $target);
         if ($refusal !== null) {
             throw new GracefulShutdownException('lameco:rollback refused: ' . $refusal . "\n"
                 . 'Roll back with a revert PR and a new deploy instead, with a database restore if needed.');
@@ -1236,6 +1231,14 @@ task('lameco:rollback', function (): void {
         }
         if (basename(run('readlink {{current_path}}')) !== $target) {
             throw new \RuntimeException('After rollback, ' . get('current_path') . ' does not point at release ' . $target . '.');
+        }
+        // The switch is done: free the publication mutex before the aftercare, which can take longer than the 30
+        // seconds lameco:hold:set and a deploy's last hold check wait for it.
+        try {
+            releaseRollbackMutex($mutexToken);
+            $mutexToken = null;
+        } catch (\Throwable $exception) {
+            $problems[] = 'publication lock release (' . failureSummary($exception) . ')';
         }
 
         // Restart first: until then, PHP-FPM and queue workers of the rolled-back release keep running and could
@@ -1262,10 +1265,15 @@ task('lameco:rollback', function (): void {
                 $steps['bin/console cache:clear'] = fn () => run('cd {{current_path}} && {{bin/php}} {{current_path}}/bin/console cache:clear --no-interaction');
                 break;
             case 'laravel':
-                $steps['artisan optimize:clear'] = fn () => run('cd {{current_path}} && {{bin/php}} {{current_path}}/artisan optimize:clear');
+                // Only what lives in the shared storage/ and was written by the rolled-back release: compiled views
+                // and the application cache. The config, route and event caches are in bootstrap/cache of each
+                // release, built for that release when it was deployed; optimize:clear would delete the old
+                // release's valid ones and leave it without them.
+                $steps['artisan view:clear'] = fn () => run('cd {{current_path}} && {{bin/php}} {{current_path}}/artisan view:clear');
+                $steps['artisan cache:clear'] = fn () => run('cd {{current_path}} && {{bin/php}} {{current_path}}/artisan cache:clear');
                 break;
         }
-        // With its hooks: invoke() runs a single task, which would skip project jobs added in before('crontab:sync').
+        // With its hooks (project jobs added in before('crontab:sync')), each only when its host selection matches.
         $steps['crontab:sync'] = fn () => invokeWithHooks('crontab:sync');
         // Each step runs even when an earlier one fails: the old release is live already and needs all of them.
         foreach ($steps as $name => $step) {
@@ -1290,6 +1298,14 @@ task('lameco:rollback', function (): void {
             $problems[] = 'journal (' . failureSummary($exception) . ')';
         }
     } finally {
+        // Also on a refusal or failure: nothing of this run stays behind.
+        if ($mutexToken !== null) {
+            try {
+                releaseRollbackMutex($mutexToken);
+            } catch (\Throwable $exception) {
+                rawWarning('lameco:rollback: the publication lock was not released (' . failureSummary($exception) . '); it is taken over after five minutes.');
+            }
+        }
         run('rm -f {{deploy_path}}/.dep/deploy.lock');
     }
 
@@ -1300,6 +1316,8 @@ task('lameco:rollback', function (): void {
 });
 
 before('deploy:setup', 'lameco:prepare_current');
+// First after the switch: the release is live from here, even when a later step fails.
+after('deploy:symlink', 'lameco:journal:published');
 // Right after the switch, so lameco:hold:set waits no longer than needed.
 after('deploy:symlink', 'lameco:hold:release');
 after('deploy:symlink', 'lameco:remove_stub_release');
@@ -1328,16 +1346,12 @@ if (in_array(get('lameco_project_type'), ['symfony', 'kunstmaan'], true)) {
     before('deploy:symlink', 'database:migrate');
 }
 
-// Production hold and journal, for every project type. The hooks sit on the tasks themselves, so they stay when a
-// project redefines a migration task after this file (task() keeps the existing task and its hooks).
+// Production hold and journal, for every project type.
 after('deploy:lock', 'lameco:hold:check');
 after('deploy:release', 'lameco:journal:begin');
-foreach (migrationTasks(get('lameco_project_type')) as $migrationTask) {
-    if (Deployer::get()->tasks->has($migrationTask)) {
-        before($migrationTask, 'lameco:migrations:capture');
-        after($migrationTask, 'lameco:migrations:record');
-    }
-}
+// Registered after the other before('deploy:symlink') hooks, so it runs ahead of them and outside the publication
+// mutex that lameco:hold:recheck takes.
+before('deploy:symlink', 'lameco:migrations:detect');
 after('deploy', 'lameco:journal:deploy');
 after('deploy:failed', 'lameco:hold:release');
 after('deploy:failed', 'lameco:hold:unlock_refused');
