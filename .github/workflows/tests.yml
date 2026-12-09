@@ -10,7 +10,8 @@ permissions:
 jobs:
   tests:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # The journal and rollback end-to-end test runs some 25 real deploys of about 10 seconds each.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
         with:

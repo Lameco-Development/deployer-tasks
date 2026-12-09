@@ -49,6 +49,25 @@ before "the DB state is measured before the switch" lameco:journal:measure deplo
 before "publication is recorded before the restarts" lameco:journal:published lameco:restart_php
 before "the rollback target is protected before cleanup" lameco:journal:protect deploy:cleanup
 before "the deploy is recorded as finished after crontab:sync" crontab:sync lameco:journal:finished
+before "the DB state is measured before the hold is checked again" lameco:journal:measure lameco:hold:recheck
+before "the hold is checked again right before the switch" lameco:hold:recheck deploy:symlink
+
+# The same hooks in the Craft recipe: the snapshot must see the DB before any migration, the measurement after the
+# project config.
+cat > deploy.php << PHP
+<?php
+namespace Deployer;
+require 'recipe/craftcms.php';
+require '$root/src/tasks.php';
+localhost('staging');
+PHP
+tree="$("$dep" tree deploy 2>&1)"
+
+before "Craft: the snapshot is taken before the migrations" lameco:journal:snapshot craft:migrate/all
+before "Craft: the snapshot is taken before composer can run scripts" lameco:journal:snapshot deploy:vendors
+before "Craft: the DB state is measured after the project config" craft:project-config/apply lameco:journal:measure
+before "Craft: the DB state is measured after garbage collection" craft:gc lameco:journal:measure
+before "Craft: the DB state is measured before the switch" lameco:journal:measure deploy:symlink
 
 if [ "$failed" -ne 0 ]; then
   printf '%s\n' "$tree"
