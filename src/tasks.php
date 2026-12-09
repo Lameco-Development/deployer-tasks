@@ -1148,11 +1148,8 @@ task('lameco:journal:deploy', function (): void {
         }
         // A migration step that is not one of the recipe's (a project's own task, defined after this file) ran
         // without a captured result.
-        foreach (deployTaskNames() as $name) {
-            if (stripos($name, 'migrat') !== false && ! str_starts_with($name, 'lameco:migrations:')
-                && ! in_array($name, migrationTasks(get('lameco_project_type')), true)) {
-                $migrations = combineMigrations($migrations, 'unknown');
-            }
+        if (uncapturedMigrationTasks(deployTaskNames(), get('lameco_project_type')) !== []) {
+            $migrations = combineMigrations($migrations, 'unknown');
         }
         $lane = optionString('lane');
         appendJournal([

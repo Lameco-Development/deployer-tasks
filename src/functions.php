@@ -589,6 +589,31 @@ function migrationTasks(string $projectType): array
 }
 
 /**
+ * Project tasks whose name contains "migrat" but that are known to touch no database, so they leave a deploy's
+ * migration result alone. `formie_uploads:migrate` moves Formie uploads on disk.
+ */
+const NON_DATABASE_MIGRATION_TASKS = ['formie_uploads:migrate'];
+
+/**
+ * The tasks among $taskNames that look like a migration step (their name contains "migrat") but whose result is
+ * not captured: not one of the recipe's own steps, not lameco's capture tasks and not a known non-database task.
+ * Each makes the deploy's migration result `unknown`, so a rollback across it is refused.
+ *
+ * @param list<string> $taskNames
+ * @return list<string>
+ */
+function uncapturedMigrationTasks(array $taskNames, string $projectType): array
+{
+    return array_values(array_filter(
+        $taskNames,
+        fn (string $name): bool => stripos($name, 'migrat') !== false
+            && ! str_starts_with($name, 'lameco:migrations:')
+            && ! in_array($name, migrationTasks($projectType), true)
+            && ! in_array($name, NON_DATABASE_MIGRATION_TASKS, true),
+    ));
+}
+
+/**
  * Extended regular expressions for the output of a migration step: `yes` when migrations were applied, `no` when
  * there was nothing to apply. Taken from the frameworks' own messages: Craft's MigrateController (migrate/all,
  * migrate/up), Doctrine Migrations' MigrateCommand and DbalMigrator, Laravel's Migrator.
