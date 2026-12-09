@@ -217,7 +217,7 @@ check "a hold set during the deploy stops publication" stop "The release was not
 rm -f "$dir/hold-during-deploy"
 assert "the live release is unchanged" "$(current)" = "$live"
 assert "the stopped deploy leaves no lock" ! -f "$host/.dep/deploy.lock"
-assert "the stopped deploy leaves no publication mutex" ! -d "$host/shared/.dep/production-hold.lock"
+assert "the stopped deploy leaves no publication mutex" ! -e "$host/shared/.dep/production-hold.lock"
 assert "the stopped deploy is journaled as failed" "$(last_field status)" = failed
 check "that hold is cleared" pass "Production hold cleared" "$dep" lameco:hold:clear production
 

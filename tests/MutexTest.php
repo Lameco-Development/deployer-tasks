@@ -38,12 +38,37 @@ final class MutexTest extends TestCase
         self::assertSame(0, proc_close($second));
 
         self::assertSame("start\nend\nstart\nend\n", file_get_contents($this->dir . '/log'));
-        self::assertDirectoryDoesNotExist($this->dir . '/journal.lock');
+        self::assertFileDoesNotExist($this->dir . '/journal.lock');
+    }
+
+    public function testTheMutexHoldsWhereMkdirIsNotAtomic(): void
+    {
+        // uutils coreutils' mkdir (Ubuntu 26.04) checks for the path before creating it: two concurrent calls on one
+        // path can both succeed.
+        mkdir($this->dir . '/bin');
+        file_put_contents($this->dir . '/bin/mkdir', "#!/bin/sh\nfor a; do last=\$a; done\n[ -e \"\$last\" ] && exit 1\nsleep 0.2\nexec /bin/mkdir -p \"\$@\"\n");
+        chmod($this->dir . '/bin/mkdir', 0755);
+        $log = escapeshellarg($this->dir . '/log');
+        $command = mutexCommand(
+            escapeshellarg($this->dir . '/journal.lock'),
+            'echo start >> ' . $log . '; sleep 0.3; echo end >> ' . $log,
+        );
+
+        $environment = ['PATH' => $this->dir . '/bin:' . getenv('PATH')];
+        $processes = [];
+        for ($i = 0; $i < 4; $i++) {
+            $processes[] = proc_open(['bash', '-c', $command], [], $pipes, null, $environment);
+        }
+        foreach ($processes as $process) {
+            self::assertSame(0, proc_close($process));
+        }
+
+        self::assertSame(str_repeat("start\nend\n", 4), file_get_contents($this->dir . '/log'));
     }
 
     public function testAMutexLeftByAKilledRunIsTakenOverAfterFiveMinutes(): void
     {
-        mkdir($this->dir . '/journal.lock');
+        file_put_contents($this->dir . '/journal.lock', "killed-run\n");
         touch($this->dir . '/journal.lock', time() - 600);
 
         exec('bash -c ' . escapeshellarg(mutexCommand(escapeshellarg($this->dir . '/journal.lock'), 'echo ran')), $output, $status);
@@ -54,7 +79,7 @@ final class MutexTest extends TestCase
 
     public function testConcurrentTakeoversOfOneStaleMutexLeaveExactlyOneOwner(): void
     {
-        mkdir($this->dir . '/journal.lock');
+        file_put_contents($this->dir . '/journal.lock', "killed-run\n");
         touch($this->dir . '/journal.lock', time() - 600);
         $log = escapeshellarg($this->dir . '/log');
         $command = mutexCommand(
@@ -76,9 +101,9 @@ final class MutexTest extends TestCase
     public function testARunReleasesOnlyAMutexItStillOwns(): void
     {
         // The run's mutex was taken over (it ran longer than five minutes); the new owner keeps it.
-        exec('bash -c ' . escapeshellarg(mutexCommand(escapeshellarg($this->dir . '/journal.lock'), 'echo other > "$l/owner"')), $output, $status);
+        exec('bash -c ' . escapeshellarg(mutexCommand(escapeshellarg($this->dir . '/journal.lock'), 'echo other > "$l"')), $output, $status);
 
         self::assertSame(0, $status);
-        self::assertSame("other\n", (string) @file_get_contents($this->dir . '/journal.lock/owner'));
+        self::assertSame("other\n", (string) @file_get_contents($this->dir . '/journal.lock'));
     }
 }

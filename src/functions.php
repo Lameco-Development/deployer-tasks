@@ -835,39 +835,53 @@ function holdRefusal(): ?string
 }
 
 /**
- * A shell command that runs $command while holding the mkdir mutex $lockDir (a shell word), and releases it when
- * the command ends, if it still owns it. Gives up with exit code 75 after 30 seconds; a mutex older than five
- * minutes is left over from a killed run and is taken over.
+ * A shell command that runs $command while holding the mutex $lockFile (a shell word), and releases it when the
+ * command ends, if it still owns it. Gives up with exit code 75 after 30 seconds; a mutex older than five minutes is
+ * left over from a killed run and is taken over.
  */
-function mutexCommand(string $lockDir, string $command): string
+function mutexCommand(string $lockFile, string $command): string
 {
-    return acquireMutexCommand($lockDir, bin2hex(random_bytes(8)))
-        . 'trap \'if [ "$(cat "$l/owner" 2>/dev/null)" = "$t" ]; then rm -rf "$l"; fi\' EXIT; ' . $command;
+    return acquireMutexCommand($lockFile, bin2hex(random_bytes(8)))
+        . 'trap \'' . releaseMutexCommand() . '\' EXIT; ' . $command;
 }
 
 /**
  * The first half of mutexCommand(): takes the mutex and leaves it taken, with `$l` set to its path and `$t` to
- * $token, which it writes to `$l/owner`.
+ * $token, which is the mutex file's content.
+ *
+ * The mutex is a file the shell creates with noclobber, an exclusive open the kernel decides, so exactly one run
+ * creates it. Not `mkdir`: uutils coreutils' mkdir (Ubuntu 26.04) checks for the path before creating it, and two
+ * runs can both succeed.
  *
  * Taking over a stale mutex happens under a second mutex (`$l.takeover`), which re-checks the age before removing
  * it: two runs that both saw the same stale mutex would otherwise both remove it, the second one removing the
- * fresh mutex of the first. After the removal every run competes on mkdir again, so exactly one gets it. A takeover
- * guard older than five minutes is left by a run killed during its takeover and is removed.
+ * fresh mutex of the first. After the removal every run competes on the create again, so exactly one gets it. A
+ * takeover guard older than five minutes is left by a run killed during its takeover and is removed.
  */
-function acquireMutexCommand(string $lockDir, string $token): string
+function acquireMutexCommand(string $lockFile, string $token): string
 {
     $stale = '[ -n "$(find "$1" -maxdepth 0 -mmin +5 2>/dev/null)" ]';
 
-    return 'l=' . $lockDir . '; t=' . escapeshellarg($token) . '; i=0; '
+    return 'l=' . $lockFile . '; t=' . escapeshellarg($token) . '; i=0; '
         . 'lameco_stale() { ' . $stale . '; }; '
-        . 'while ! mkdir "$l" 2>/dev/null; do '
+        . 'lameco_take() { (set -C; echo "$t" > "$1") 2>/dev/null; }; '
+        . 'while ! lameco_take "$l"; do '
         . 'if lameco_stale "$l"; then '
-        . 'if mkdir "$l.takeover" 2>/dev/null; then '
-        . 'if lameco_stale "$l"; then rm -rf "$l"; fi; rmdir "$l.takeover"; continue; '
-        . 'elif lameco_stale "$l.takeover"; then rmdir "$l.takeover" 2>/dev/null; fi; '
+        . 'if lameco_take "$l.takeover"; then '
+        . 'if lameco_stale "$l"; then rm -f "$l"; fi; rm -f "$l.takeover"; continue; '
+        . 'elif lameco_stale "$l.takeover"; then rm -f "$l.takeover"; fi; '
         . 'fi; '
         . 'i=$((i+1)); if [ "$i" -gt 30 ]; then echo "$l is held by another run." >&2; exit 75; fi; sleep 1; '
-        . 'done; echo "$t" > "$l/owner"; ';
+        . 'done; ';
+}
+
+/**
+ * Removes the mutex `$l` if it still holds the token `$t`: after five minutes another run may have taken over a
+ * mutex it considered stale. Contains no single quotes, so it fits in a trap.
+ */
+function releaseMutexCommand(): string
+{
+    return 'if [ "$(cat "$l" 2>/dev/null)" = "$t" ]; then rm -f "$l"; fi';
 }
 
 /**

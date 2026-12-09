@@ -1027,7 +1027,7 @@ task('lameco:hold:release', function (): void {
         return;
     }
     // Only our own: after five minutes another run may have taken over a mutex it considered stale.
-    run('l=' . holdLockPath() . '; if [ "$(cat "$l/owner" 2>/dev/null)" = ' . escapeshellarg((string) get('lameco_hold_lock_token')) . ' ]; then rm -rf "$l"; fi');
+    run('l=' . holdLockPath() . '; t=' . escapeshellarg((string) get('lameco_hold_lock_token')) . '; ' . releaseMutexCommand());
 });
 
 // The Craft recipe keeps the deploy lock on failure; a deploy refused by the hold must not, or the next deploy
