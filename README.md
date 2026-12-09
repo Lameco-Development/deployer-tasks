@@ -30,7 +30,7 @@ Loads project configuration for use in custom tasks.
 - Sets `lameco_project_type`, `lameco_dump_dir`, and `lameco_public_dir` accordingly.
 - These variables are used in default directory settings and can be overridden in your `deploy.php`.
 - Adds shared directories per project type: `{{lameco_public_dir}}/uploads` for Kunstmaan and Craft CMS, plus `translations` for Craft CMS.
-- For Craft CMS, `{{lameco_public_dir}}/formie-uploads` is shared only while `config/project/project.yaml` still contains `@webroot/formie-uploads`. Projects that moved Formie uploads to `@storage/formie-uploads` keep them in `storage`, which Deployer's `recipe/craftcms.php` already shares. Only the literal string `@webroot/formie-uploads` is recognised: a path set through an environment variable, or a `@webroot` filesystem with `formie-uploads` as its subpath, is not, and then `{{lameco_public_dir}}/formie-uploads` is no longer shared.
+- Formie uploads are not shared from the webroot: Craft CMS projects keep them in `@storage/formie-uploads`, inside `storage`, which Deployer's `recipe/craftcms.php` already shares.
 
 ---
 
@@ -256,15 +256,6 @@ Ruimt de stub-release van `lameco:prepare_current` op.
 
 - Draait na `deploy:symlink` en verwijdert `releases/{{lameco_stub_release}}` zodra `{{current_path}}` naar een
   echte release wijst. Mislukt een deploy eerder, dan blijft de stub staan en ruimt de volgende deploy hem op.
-
----
-
-### lameco:warn_webroot_formie_uploads
-
-Warns that a Craft CMS project still stores Formie uploads in the webroot.
-
-- Runs once after `deploy:success`, also with several hosts.
-- Prints a warning only for a Craft CMS project that requires `verbb/formie` and whose `config/project/project.yaml` still contains `@webroot/formie-uploads` (see `lameco:load` for the shared directory that goes with it).
 
 ---
 
