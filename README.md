@@ -6,7 +6,7 @@ A collection of common tasks for [Deployer](https://deployer.org/) to streamline
 
 - PHP 8.4 or higher
 - Deployer 7.0 or higher
-- MariaDB client tools (`mariadb` and `mariadb-dump`) on every host that runs the database tasks (`lameco:db_download`, `lameco:db_upload`, `lameco:sync`, `lameco:deactivate`) — both locally and on each remote host. The legacy `mysql` / `mysqldump` binaries are no longer invoked; see [Upgrading from 1.x](#upgrading-from-1x).
+- MariaDB client tools (`mariadb` and `mariadb-dump`) on every host that runs the database tasks (`lameco:db_download`, `lameco:db_upload`, `lameco:sync`, `lameco:deactivate`, and the health journal on Craft CMS hosts) — both locally and on each remote host. The legacy `mysql` / `mysqldump` binaries are no longer invoked; see [Upgrading from 1.x](#upgrading-from-1x).
 
 ## Installation
 
@@ -268,6 +268,46 @@ Warns that a Craft CMS project still stores Formie uploads in the webroot.
 
 ---
 
+### Health journal, rollback and production hold
+
+These tasks give the deploy workflow what it needs to judge a deploy and, when it is safe, to put the previous release back without git.
+
+**Health journal.** On Craft CMS projects every `dep deploy` appends JSON events to `{{deploy_path}}/.dep/journal`:
+
+- after `deploy:update_code` (`lameco:journal:snapshot`): release, previous release, git revision, `composer.lock` hash, `lane`, user, the log baseline (byte size and error signatures of the two newest `storage/logs/web-*.log` and `queue-*.log`, `phperrors.log`, and the PHP-FPM error log when `lameco_php_fpm_error_log` is set) and the DB state;
+- as the last step before `deploy:symlink` (`lameco:journal:measure`): the DB state again, after `craft:migrate/all`, `craft:project-config/apply` and every other hook before the switch;
+- right after `deploy:symlink` (`lameco:journal:published`), after the whole deploy (`lameco:journal:finished`) and on failure (`lameco:journal:failed`).
+
+The DB state is read with `mariadb` and the credentials in `shared/.env`: migration count and last name per track, Craft's `schemaVersion`, the `schemaVersion` of every plugin and an MD5 of the `projectconfig` table. Each deploy gets a write verdict:
+
+- `yes`: the DB state differs after migrations and project config;
+- `unknown`: the state could not be measured, a task outside `lameco_journal_allowed_tasks` ran in the deploy (such as a project's own hook after `deploy:publish`), or the deploy did not finish (aborted before or after the switch);
+- `none`: none of the above.
+
+Unknown counts as a write. Writing the journal never breaks a deploy; a missing event only makes the verdict `unknown`. The journal is on by default for Craft CMS and off for other project types; turn it off with `set('lameco_health_journal', false)`. Add a project's own read-only tasks with `add('lameco_journal_allowed_tasks', ['app:warm_cache'])`.
+
+`dep lameco:journal:last <host>` prints the last entry (a deploy or a rollback) as one JSON line, including `write` and `write_reasons`.
+
+**lameco:rollback.** `dep lameco:rollback <host> -o rollback_from=<release>` takes the deploy lock and refuses (exit code 1, with the reason) when:
+
+- `rollback_from` is missing, or that release is no longer the active one;
+- the last journal entry is not the deploy of that release (for example after an earlier rollback);
+- that deploy had a write verdict of `yes` or `unknown`, or the DB state changed since publication or cannot be measured now;
+- the previous release has no finished deploy in the journal, was rolled back before, is marked `BAD_RELEASE` or no longer exists;
+- the previous release is older than a journaled security deploy (`-o lane=security`), including when the release being rolled back is itself a security deploy.
+
+Otherwise it switches `current` to the previous release with Deployer's `rollback` (no prompt; the bad release gets `BAD_RELEASE`), clears Craft's compiled templates and data caches and, when installed, the Blitz cache, runs `lameco:restart_php`, `lameco:restart_supervisor` and `crontab:sync`, releases the lock and journals the rollback. When one of those steps fails, the others still run and the task exits non-zero with the failures. `deploy:cleanup` never removes the previous release of the live deploy (`lameco:journal:protect`), so on staging two releases remain instead of one.
+
+**Production hold.** `dep lameco:hold:set <host> -o hold_reason="..."` writes `{{deploy_path}}/shared/.dep/production-hold`; `dep lameco:hold:clear <host>` removes it. While it exists, `lameco:hold:check` (right after `deploy:lock`, before a release is created) stops a normal deploy and releases the lock. These deploys pass and leave the hold in place:
+
+- `-o lane=security`: a security update (the journal marks it `security: true`);
+- `-o lane=revert`: the revert of the rejected release;
+- `-o override_hold=1`: a fix forward that a human approved in the workflow.
+
+`lameco:rollback`, `lameco:journal:last` and the hold tasks themselves do not check the hold. The hold check works on every project, with or without the journal.
+
+---
+
 ## Parameters
 
 - `lameco_project_type`: Project type (auto-detected: `symfony`, `kunstmaan`, `craftcms`, `laravel`)
@@ -283,6 +323,10 @@ Warns that a Craft CMS project still stores Formie uploads in the webroot.
 - `lameco_restart_supervisor`: Enable/disable supervisor restart (default: true)
 - `lameco_supervisor_configs`: Supervisor config files (default: `[get('http_user') . '.conf']`)
 - `lameco_stub_release`: Map onder `releases/` voor de stub-release van `lameco:prepare_current` (standaard: `stub`)
+- `lameco_health_journal`: Keep the health journal (default: true for Craft CMS, false otherwise)
+- `lameco_journal_log_files`: Log file patterns for the log baseline (default: `web-*.log`, `queue-*.log` and `phperrors.log` in `shared/storage/logs`)
+- `lameco_php_fpm_error_log`: Absolute path of the PHP-FPM error log for the log baseline (default: empty, not recorded)
+- `lameco_journal_allowed_tasks`: Deploy tasks that do not make the write verdict `unknown` (names or `fnmatch()` patterns)
 - `http_user`: User running PHP-FPM or supervisor
 
 ## Task Dependencies
@@ -296,6 +340,8 @@ Warns that a Craft CMS project still stores Formie uploads in the webroot.
 - `lameco:upload_assets` runs after `lameco:build_assets`
 - `lameco:restart_php` and `lameco:restart_supervisor` run after `deploy:symlink`, before `deploy:cleanup`
 - `crontab:sync` and `lameco:update_htpasswd` run after `deploy:success`
+- `lameco:hold:check` runs after `deploy:lock`
+- `lameco:journal:snapshot` runs after `deploy:update_code`, `lameco:journal:measure` last before `deploy:symlink`, `lameco:journal:published` first after `deploy:symlink`, `lameco:journal:protect` before `deploy:cleanup`, `lameco:journal:finished` after `deploy` and `lameco:journal:failed` after `deploy:failed`
 
 ## Usage
 

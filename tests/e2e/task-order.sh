@@ -41,6 +41,14 @@ before "php-fpm restarts before the previous release is removed" lameco:restart_
 before "supervisor restarts after the switch" deploy:symlink lameco:restart_supervisor
 before "supervisor restarts before the previous release is removed" lameco:restart_supervisor deploy:cleanup
 before "current_path is prepared before deploy:setup" lameco:prepare_current deploy:setup
+before "the hold is checked under the lock" deploy:lock lameco:hold:check
+before "the hold is checked before a release is created" lameco:hold:check deploy:release
+before "the snapshot sees the new code" deploy:update_code lameco:journal:snapshot
+before "assets are built before the DB state is measured" lameco:upload_assets lameco:journal:measure
+before "the DB state is measured before the switch" lameco:journal:measure deploy:symlink
+before "publication is recorded before the restarts" lameco:journal:published lameco:restart_php
+before "the rollback target is protected before cleanup" lameco:journal:protect deploy:cleanup
+before "the deploy is recorded as finished after crontab:sync" crontab:sync lameco:journal:finished
 
 if [ "$failed" -ne 0 ]; then
   printf '%s\n' "$tree"
