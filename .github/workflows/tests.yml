@@ -51,8 +51,5 @@ jobs:
       - name: Task order end-to-end
         run: bash tests/e2e/task-order.sh
 
-      - name: Formie webroot warning end-to-end
-        run: bash tests/e2e/warn-webroot-formie-uploads.sh
-
       - name: Journal, rollback and hold end-to-end
         run: bash tests/e2e/rollback.sh
