@@ -16,6 +16,15 @@ final class RollbackDecisionTest extends TestCase
         'craft' => '5.0.0.20',
         'plugins' => [],
         'project_config' => 'abc',
+        'content' => ['count' => 120, 'max_id' => 400, 'updated' => '2026-12-09 10:00:00'],
+    ];
+
+    private const array DB_STATE_MIGRATED = [
+        'migrations' => ['craft' => ['count' => 301, 'last' => 'm241201_000000_y']],
+        'craft' => '5.0.0.21',
+        'plugins' => [],
+        'project_config' => 'abc',
+        'content' => ['count' => 120, 'max_id' => 400, 'updated' => '2026-12-09 10:00:00'],
     ];
 
     public function testWriteFreeDeployRollsBackToThePreviousJournaledRelease(): void
@@ -163,6 +172,110 @@ final class RollbackDecisionTest extends TestCase
         self::assertSame('7', $decision['target']);
     }
 
+    public function testRefusesWhenAFailedMigrationAttemptLiesBetweenTargetAndBadRelease(): void
+    {
+        // Release 1 runs on schema A. Release 2 migrates to schema B and fails before the switch, so release 1
+        // keeps serving on schema B. Release 3 starts and ends on B without writing. Old code of release 1 has
+        // never been proven against schema B, so 3 -> 1 must be refused.
+        $events = [
+            ...$this->deploy('1'),
+            ...array_slice($this->deploy('2', '1', dbAfter: self::DB_STATE_MIGRATED), 0, 2),
+            ['event' => 'deploy_failed', 'release' => '2', 'at' => 't'],
+            ...$this->deploy('3', '1', dbBefore: self::DB_STATE_MIGRATED, dbAfter: self::DB_STATE_MIGRATED),
+        ];
+
+        $decision = $this->decide(
+            $events,
+            active: '3',
+            rollbackFrom: '3',
+            onDisk: ['1', '2', '3'],
+            currentDb: self::DB_STATE_MIGRATED,
+        );
+
+        self::assertFalse($decision['allowed']);
+    }
+
+    public function testRefusesWhenTheDbChangedBetweenTheTargetDeployAndTheBadDeploy(): void
+    {
+        // A manual `craft migrate` over SSH after release 6 went live: the bad deploy starts on another schema.
+        $events = [
+            ...$this->deploy('6'),
+            ...$this->deploy('7', '6', dbBefore: self::DB_STATE_MIGRATED, dbAfter: self::DB_STATE_MIGRATED),
+        ];
+
+        $decision = $this->decide($events, currentDb: self::DB_STATE_MIGRATED);
+
+        self::assertFalse($decision['allowed']);
+        self::assertStringContainsString('release 6', $decision['reason']);
+    }
+
+    public function testRefusesWhenTheTargetDbStateWasNotMeasured(): void
+    {
+        $decision = $this->decide([...$this->deploy('6', dbAfter: null), ...$this->deploy('7', '6')]);
+
+        self::assertFalse($decision['allowed']);
+    }
+
+    public function testRefusesWhenAnAttemptBetweenTargetAndBadReleaseHadAnUnknownWrite(): void
+    {
+        // Release 7 ran a project hook outside the allowlist; it was rolled back by hand with `dep rollback`,
+        // so 8 names 6 as previous release. Whatever 7's hook wrote is still in the database.
+        $events = [
+            ...$this->deploy('6'),
+            ...$this->deploy('7', '6', unknownTasks: ['app:seed']),
+            ...$this->deploy('8', '6'),
+        ];
+
+        $decision = $this->decide($events, active: '8', rollbackFrom: '8', onDisk: ['6', '7', '8']);
+
+        self::assertFalse($decision['allowed']);
+        self::assertStringContainsString('app:seed', $decision['reason']);
+    }
+
+    public function testRefusesWhenContentChangedSincePublication(): void
+    {
+        // Editors, cron or the queue of the bad release saved elements after the switch.
+        $now = self::DB_STATE;
+        $now['content'] = ['count' => 121, 'max_id' => 401, 'updated' => '2026-12-09 10:03:00'];
+
+        $decision = $this->decide([...$this->deploy('6'), ...$this->deploy('7', '6')], currentDb: $now);
+
+        self::assertFalse($decision['allowed']);
+        self::assertStringContainsString('content', $decision['reason']);
+    }
+
+    public function testRefusesWhenContentWasNotMeasured(): void
+    {
+        $now = self::DB_STATE;
+        $now['content'] = null;
+
+        $decision = $this->decide([...$this->deploy('6'), ...$this->deploy('7', '6')], currentDb: $now);
+
+        self::assertFalse($decision['allowed']);
+    }
+
+    public function testRefusesWhenTheTargetDeployFailedAfterPublication(): void
+    {
+        $events = [
+            ...array_slice($this->deploy('6'), 0, 3),
+            ['event' => 'deploy_failed', 'release' => '6', 'at' => 't'],
+            ...$this->deploy('7', '6'),
+        ];
+
+        self::assertFalse($this->decide($events)['allowed']);
+    }
+
+    public function testRefusesWhenTheBadReleaseWasPublishedWithoutAJournalSnapshot(): void
+    {
+        // `dep deploy --start-from deploy:symlink` or a failed snapshot: only the publication is known.
+        $events = [
+            ...$this->deploy('6'),
+            ['event' => 'deploy_published', 'release' => '7', 'at' => 't', 'unbound' => true],
+        ];
+
+        self::assertFalse($this->decide($events)['allowed']);
+    }
+
     /**
      * @param list<array<string, mixed>> $events
      * @param list<string> $onDisk
@@ -187,6 +300,7 @@ final class RollbackDecisionTest extends TestCase
         ?array $dbAfter = self::DB_STATE,
         array $unknownTasks = [],
         bool $security = false,
+        ?array $dbBefore = self::DB_STATE,
     ): array {
         return [
             [
@@ -194,7 +308,7 @@ final class RollbackDecisionTest extends TestCase
                 'release' => $release,
                 'previous_release' => $previous,
                 'security' => $security,
-                'db_before' => self::DB_STATE,
+                'db_before' => $dbBefore,
                 'unknown_tasks' => $unknownTasks,
                 'at' => 't',
             ],

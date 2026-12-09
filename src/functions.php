@@ -2,6 +2,8 @@
 
 namespace Deployer;
 
+require_once __DIR__ . '/host-probe.php';
+
 /**
  * Parse .env content into an associative array.
  *
@@ -562,6 +564,18 @@ function holdBlocksDeploy(bool $holdExists, string $lane, bool $overrideHold): b
 }
 
 /**
+ * Whether a deploy is a security boundary that `lameco:rollback` never crosses.
+ *
+ * Route S deploys (`-o lane=security`) always are. A route-W release that carries a new security fix is one too,
+ * but it must still be stopped by the hold like any route-W deploy, so the workflow marks it separately with
+ * `-o security_boundary=1` instead of changing its lane.
+ */
+function isSecurityBoundary(string $lane, string $securityBoundaryOption): bool
+{
+    return $lane === 'security' || in_array(strtolower($securityBoundaryOption), ['1', 'true', 'yes'], true);
+}
+
+/**
  * Tasks in the deploy that are not known to leave the database alone.
  *
  * Any such task may write (a hook that seeds data after deploy:publish, a Symfony `database:migrate`), and a
@@ -587,21 +601,28 @@ function unknownDeployTasks(array $taskNames, array $allowed): array
 }
 
 /**
- * Parse the output of the DB state query (`mariadb -N -B`, one labelled row per line) into a comparable state.
+ * Parse the output of the host probe's DB state (one labelled, tab-separated row per line) into a comparable state.
  *
  * Craft's own schemaVersion is what Craft checks before serving older code ("does not support backtracking"), so
  * it is part of the state; `info.version` is not, because a patch update without migrations changes only that.
+ * `content` is a watermark over all elements; dbStateDifferences() leaves it out (editors keep working during a
+ * deploy), rollbackDecision() uses it for writes since publication.
  *
- * @return array{migrations: array<string, array{count: int, last: string}>, craft: string, plugins: array<string, string>, project_config: ?string}|null
+ * @return array{migrations: array<string, array{count: int, last: string}>, craft: string, plugins: array<string, string>, project_config: ?string, content: ?array{count: int, max_id: ?int, updated: ?string}}|null
  *         Null when the output holds no Craft schemaVersion, so the state is unknown.
  */
 function parseDbState(string $output): ?array
 {
+    if (dbProbeFailure($output) !== null) {
+        return null;
+    }
+
     $state = [
         'migrations' => [],
         'craft' => null,
         'plugins' => [],
         'project_config' => null,
+        'content' => null,
     ];
 
     foreach (preg_split('/\r?\n/', trim($output)) as $line) {
@@ -626,6 +647,15 @@ function parseDbState(string $output): ?array
             case 'projectconfig':
                 $state['project_config'] = ($columns[1] ?? 'NULL') === 'NULL' ? null : $columns[1];
                 break;
+            case 'content':
+                if (count($columns) === 4) {
+                    $state['content'] = [
+                        'count' => (int) $columns[1],
+                        'max_id' => $columns[2] === '' ? null : (int) $columns[2],
+                        'updated' => $columns[3] === '' ? null : $columns[3],
+                    ];
+                }
+                break;
         }
     }
 
@@ -637,6 +667,14 @@ function parseDbState(string $output): ?array
     ksort($state['plugins']);
 
     return $state;
+}
+
+/**
+ * The reason the host probe gave for not measuring the DB state, or null when it measured.
+ */
+function dbProbeFailure(string $output): ?string
+{
+    return preg_match('/^unmeasured\t(.*)$/m', $output, $match) ? trim($match[1]) : null;
 }
 
 /**
@@ -673,77 +711,6 @@ function dbStateDifferences(array $before, array $after): array
     }
 
     return $differences;
-}
-
-/**
- * Error signatures in a log excerpt: exception class (or log category) plus file:line.
- *
- * Paths are made independent of the release directory, so the same error before and after a deploy has the same
- * signature. 4xx errors (`yii\web\HttpException` and its subclasses) are left out: a missing page is not a broken
- * release.
- *
- * @return list<string> Sorted, unique signatures.
- */
-function extractErrorSignatures(string $log): array
-{
-    $signatures = [];
-
-    foreach (preg_split('/\r?\n/', $log) as $line) {
-        if (! preg_match('/\.(?:ERROR|CRITICAL|ALERT|EMERGENCY)\]|\[error\]|PHP (?:Fatal|Parse) error/', $line)) {
-            continue;
-        }
-        if (str_contains($line, 'HttpException')) {
-            continue;
-        }
-
-        if (preg_match('/\] ([A-Za-z_][\w\\\\]*(?:Exception|Error)): /', $line, $match)
-            || preg_match('/Uncaught ([A-Za-z_][\w\\\\]*)/', $line, $match)
-            || preg_match('/^\S+ \S+ \[[^\]]+\] \[([^\]]+?)(?::\d+)?\]/', $line, $match)
-        ) {
-            $class = $match[1];
-        } elseif (preg_match('/PHP (?:Fatal|Parse) error/', $line, $match)) {
-            $class = $match[0];
-        } else {
-            $class = 'error';
-        }
-
-        $location = null;
-        if (preg_match('# in (/\S+\.php):(\d+)#', $line, $match) || preg_match('# in (/\S+\.php) on line (\d+)#', $line, $match)) {
-            $path = preg_replace('#^.*/releases/[^/]+/#', 'releases/*/', $match[1]);
-            $location = $path . ':' . $match[2];
-        }
-
-        $signatures[$location === null ? $class : $class . ' @ ' . $location] = true;
-    }
-
-    $signatures = array_keys($signatures);
-    sort($signatures, SORT_STRING);
-
-    return $signatures;
-}
-
-/**
- * Parse the log baseline command output: a `@@lameco-log <size> <path>` line per file, followed by its tail.
- *
- * @return array<string, array{offset: int, signatures: list<string>}>
- */
-function parseLogBaseline(string $output): array
-{
-    $baseline = [];
-
-    foreach (preg_split('/^@@lameco-log /m', $output, -1, PREG_SPLIT_NO_EMPTY) as $chunk) {
-        [$header, $tail] = array_pad(explode("\n", $chunk, 2), 2, '');
-        if (! preg_match('/^(\d+) (.+)$/', trim($header), $match)) {
-            continue;
-        }
-        $baseline[$match[2]] = [
-            'offset' => (int) $match[1],
-            // Bounded, so one journal line stays far below the shell's argument size limit.
-            'signatures' => array_slice(extractErrorSignatures($tail), 0, 200),
-        ];
-    }
-
-    return $baseline;
 }
 
 /**
@@ -790,14 +757,26 @@ function foldJournal(array $events): array
             continue;
         }
 
-        if ($type === 'deploy_failed' && $release === null && $entries !== []) {
-            // The failure hook cannot tell which release it belongs to: it is the deploy that is still running.
-            $lastEntry = $entries[count($entries) - 1];
-            if ($lastEntry['type'] === 'deploy' && in_array($lastEntry['status'], ['started', 'published'], true)) {
-                $release = (string) $lastEntry['release'];
-            }
+        if ($type === 'deploy_published' && $release !== null && ! isset($deployIndex[$release])) {
+            // Published without a journaled start (`--start-from`, a failed snapshot, the journal switched on
+            // halfway): nothing is known about what this deploy wrote.
+            $entries[] = [
+                'type' => 'deploy',
+                'release' => $release,
+                'previous_release' => null,
+                'unbound' => true,
+                'at' => $event['at'] ?? null,
+                'db_before' => null,
+                'db_after' => null,
+                'published' => true,
+                'status' => 'published',
+            ];
+            $deployIndex[$release] = count($entries) - 1;
+            continue;
         }
 
+        // A failure without a release happened before the snapshot (git, lock): that attempt wrote nothing, and
+        // it must not mark the deploy that may be running next to it.
         if ($release === null || ! isset($deployIndex[$release])) {
             continue;
         }
@@ -852,12 +831,21 @@ function deployWriteVerdict(array $entry): array
     if (($entry['status'] ?? null) !== 'succeeded') {
         $reasons[] = 'deploy did not finish (status ' . ($entry['status'] ?? 'unknown') . ')';
     }
+    if (! empty($entry['unbound'])) {
+        $reasons[] = 'release was published without a journal snapshot';
+    }
 
     return [$reasons === [] ? 'none' : 'unknown', $reasons];
 }
 
 /**
  * Decide whether `lameco:rollback` may switch back, and to which release.
+ *
+ * Old code is only trusted on a database it is known to have run on: the database now must equal what the bad
+ * deploy left behind, which must equal what it started on, which must equal what the target release left behind
+ * when its own deploy finished. Every attempt in between must be write-free as well (a failed attempt may have
+ * migrated before it stopped), and no content may have been written since publication. Anything unmeasured counts
+ * as a difference.
  *
  * @param list<array<string, mixed>> $entries        Folded journal, oldest first.
  * @param string                     $activeRelease  Release {{current_path}} points at now.
@@ -881,44 +869,84 @@ function rollbackDecision(array $entries, string $activeRelease, string $rollbac
         return $refuse(sprintf('Release %s is not active (active: %s); a newer deploy or rollback replaced it.', $rollbackFrom, $activeRelease ?: 'none'));
     }
 
-    $last = $entries === [] ? null : $entries[count($entries) - 1];
-    if ($last === null || $last['type'] !== 'deploy' || (string) $last['release'] !== $rollbackFrom) {
+    $badIndex = count($entries) - 1;
+    $bad = $entries === [] ? null : $entries[$badIndex];
+    if ($bad === null || $bad['type'] !== 'deploy' || (string) $bad['release'] !== $rollbackFrom) {
         return $refuse(sprintf('The last journal entry is not the deploy of release %s, so it is unknown what happened since.', $rollbackFrom));
     }
 
-    if ($last['write'] !== 'none') {
+    if ($bad['write'] !== 'none') {
         return $refuse(sprintf(
             'Deploy of release %s had %s write work (%s); old code could not be trusted with this database.',
             $rollbackFrom,
-            $last['write'] === 'yes' ? 'database' : 'unknown',
-            implode('; ', $last['write_reasons']),
+            $bad['write'] === 'yes' ? 'database' : 'unknown',
+            implode('; ', $bad['write_reasons']),
         ));
     }
 
     if ($currentDb === null) {
         return $refuse('The DB state cannot be measured now, so writes since publication cannot be ruled out.');
     }
-    $sincePublication = dbStateDifferences($last['db_after'], $currentDb);
+    $sincePublication = dbStateDifferences($bad['db_after'], $currentDb);
     if ($sincePublication !== []) {
         return $refuse('The DB state changed since publication: ' . implode('; ', $sincePublication) . '.');
     }
+    $contentThen = $bad['db_after']['content'] ?? null;
+    $contentNow = $currentDb['content'] ?? null;
+    if (! is_array($contentThen) || ! is_array($contentNow)) {
+        return $refuse('The content watermark was not measured, so content written since publication cannot be ruled out.');
+    }
+    if ($contentThen !== $contentNow) {
+        return $refuse('Elements (content) were written since publication, by editors or by the cron or queue of release ' . $rollbackFrom . '.');
+    }
 
-    $target = isset($last['previous_release']) ? (string) $last['previous_release'] : '';
+    $target = isset($bad['previous_release']) ? (string) $bad['previous_release'] : '';
     if ($target === '') {
         return $refuse('The journal names no previous release for release ' . $rollbackFrom . '.');
     }
 
     $targetIndex = null;
     foreach ($entries as $i => $entry) {
-        if ($entry['type'] === 'deploy' && (string) $entry['release'] === $target) {
+        if ($i < $badIndex && $entry['type'] === 'deploy' && (string) $entry['release'] === $target) {
             $targetIndex = $i;
         }
         if ($entry['type'] === 'rollback' && (string) ($entry['from'] ?? '') === $target) {
             return $refuse('Release ' . $target . ' was rolled back before, so it is not a healthy release.');
         }
     }
+    // `succeeded` only says the deploy command ran to its end; it is the strongest health evidence on the host.
     if ($targetIndex === null || $entries[$targetIndex]['status'] !== 'succeeded') {
         return $refuse('Release ' . $target . ' has no finished deploy in the journal, so it is not known to be healthy.');
+    }
+
+    $targetDb = $entries[$targetIndex]['db_after'] ?? null;
+    $badStart = $bad['db_before'] ?? null;
+    if (! is_array($targetDb) || ! is_array($badStart)) {
+        return $refuse('The DB state after the deploy of release ' . $target . ' or before the deploy of release ' . $rollbackFrom . ' was not measured.');
+    }
+    $inBetween = dbStateDifferences($targetDb, $badStart);
+    if ($inBetween !== []) {
+        return $refuse(sprintf(
+            'The database changed after release %s went live and before release %s started (%s); release %s never ran on it.',
+            $target,
+            $rollbackFrom,
+            implode('; ', $inBetween),
+            $target,
+        ));
+    }
+
+    for ($i = $targetIndex + 1; $i < $badIndex; $i++) {
+        $entry = $entries[$i];
+        if ($entry['type'] === 'deploy' && ($entry['write'] ?? 'unknown') !== 'none') {
+            return $refuse(sprintf(
+                'Deploy attempt of release %s, between %s and %s, had %s write work (%s).',
+                $entry['release'],
+                $target,
+                $rollbackFrom,
+                $entry['write'] === 'yes' ? 'database' : 'unknown',
+                implode('; ', $entry['write_reasons'] ?? []),
+            ));
+        }
     }
 
     if (! in_array($target, $releasesOnDisk, true)) {
@@ -977,14 +1005,15 @@ function appendJournal(array $event): void
 }
 
 /**
- * The folded journal of the current host, oldest entry first.
+ * The folded journal of the current host, oldest entry first. Only the last 300 events are read: enough for every
+ * rollback decision (it looks back to the previous release), and little to print with -v.
  *
  * @return list<array<string, mixed>>
  */
 function readJournal(): array
 {
     $events = [];
-    foreach (preg_split('/\r?\n/', run('if [ -f {{deploy_path}}/.dep/journal ]; then tail -n 1000 {{deploy_path}}/.dep/journal; fi')) as $line) {
+    foreach (preg_split('/\r?\n/', run('if [ -f {{deploy_path}}/.dep/journal ]; then tail -n 300 {{deploy_path}}/.dep/journal; fi')) as $line) {
         $event = json_decode($line, true);
         if (is_array($event)) {
             $events[] = $event;
@@ -995,46 +1024,50 @@ function readJournal(): array
 }
 
 /**
- * Measure migration history, schemaVersions and the project config hash from Craft's tables.
- *
- * Read-only queries with the credentials of the shared .env. Any failure (no credentials, another database driver,
- * a missing table, no client) yields null: an unmeasured state, which every decision treats as a possible write.
+ * Run host-probe.php on the host. The script travels base64-encoded with the command; the arguments are passed
+ * as shell words (callers quote them). Output is whatever the probe prints: never credentials or log lines.
  */
-function measureDbState(): ?array
+function runHostProbe(string $arguments): string
+{
+    $script = file_get_contents(__DIR__ . '/host-probe.php');
+    $path = '{{deploy_path}}/.dep/lameco-host-probe.php';
+
+    return run(
+        'mkdir -p {{deploy_path}}/.dep && printf %s ' . escapeshellarg(base64_encode((string) $script)) . ' | base64 -d > ' . $path
+        . ' && {{bin/php}} -d display_errors=0 ' . $path . ' ' . $arguments . ' 2>/dev/null',
+        timeout: 60,
+    );
+}
+
+/**
+ * Measure migration history, schemaVersions, the project config hash and the content watermark from Craft's
+ * tables, with the connection Craft itself would use for $releaseDir.
+ *
+ * The host probe reads the credentials and queries on the host; nothing secret passes through a command line, an
+ * output or an exception message. Any failure yields null: an unmeasured state, which every decision treats as a
+ * possible write. Only a fixed-text reason is printed.
+ */
+function measureDbState(string $releaseDir): ?array
 {
     try {
-        $env = fetchEnv(run('cat {{deploy_path}}/shared/.env 2>/dev/null || true'));
-        [$user, $password, $database] = extractDbCredentials($env);
-        if (! isset($user, $password, $database) || ! in_array($env['CRAFT_DB_DRIVER'] ?? 'mysql', ['mysql', 'mariadb'], true)) {
-            return null;
-        }
-        [$host, $port] = extractDbHostPort($env);
-
-        $prefix = preg_replace('/[^A-Za-z0-9_]/', '', (string) ($env['CRAFT_DB_TABLE_PREFIX'] ?? ''));
-        $sql = implode(' ', [
-            'SET SESSION group_concat_max_len = 4294967295;',
-            "SELECT 'migration', track, COUNT(*), MAX(name) FROM `{$prefix}migrations` GROUP BY track ORDER BY track;",
-            "SELECT 'craft', schemaVersion FROM `{$prefix}info`;",
-            "SELECT 'plugin', handle, schemaVersion FROM `{$prefix}plugins` ORDER BY handle;",
-            "SELECT 'projectconfig', MD5(GROUP_CONCAT(CONCAT(path, '=', value) ORDER BY path SEPARATOR '\\n')) FROM `{$prefix}projectconfig`;",
-        ]);
-
-        $command = 'MYSQL_PWD=' . escapeshellarg((string) $password) . ' mariadb -N -B'
-            . ($host !== null ? ' -h ' . escapeshellarg((string) $host) : '')
-            . ($port !== null ? ' -P ' . escapeshellarg((string) $port) : '')
-            . ' -u ' . escapeshellarg((string) $user) . ' ' . escapeshellarg((string) $database)
-            . ' -e ' . escapeshellarg($sql);
-
-        return parseDbState(run($command));
+        $output = runHostProbe('db-state ' . escapeshellarg($releaseDir));
     } catch (\Throwable $exception) {
-        warning('DB state not measured: ' . $exception->getMessage());
+        // The exception message holds the command and its output; neither is needed to say that it failed.
+        rawWarning('DB state not measured: the host probe did not finish (' . new \ReflectionClass($exception)->getShortName() . ').');
         return null;
     }
+
+    $state = parseDbState($output);
+    if ($state === null) {
+        rawWarning('DB state not measured: ' . (dbProbeFailure($output) ?? 'no Craft schemaVersion found') . '.');
+    }
+
+    return $state;
 }
 
 /**
  * Byte offset and error signatures of the newest log files, so the health check after the deploy can tell new
- * errors from known ones. Only the last 128 KiB of each file is read.
+ * errors from known ones. The host probe reads the last 128 KiB of each file and returns signatures only.
  *
  * @return array<string, array{offset: int, signatures: list<string>}>
  */
@@ -1051,14 +1084,32 @@ function measureLogBaseline(): array
     }
 
     try {
-        return parseLogBaseline(run(
-            'for f in ' . implode(' ', $files) . '; do if [ -r "$f" ]; then '
-            . 'printf \'@@lameco-log %s %s\n\' "$(wc -c < "$f" | tr -d \' \')" "$f"; tail -c 131072 "$f"; echo; fi; done',
-        ));
+        $baseline = json_decode(runHostProbe('log-baseline ' . implode(' ', $files)), true);
     } catch (\Throwable $exception) {
-        warning('Log baseline not recorded: ' . $exception->getMessage());
+        rawWarning('Log baseline not recorded: the host probe did not finish (' . new \ReflectionClass($exception)->getShortName() . ').');
         return [];
     }
+
+    return is_array($baseline) ? $baseline : [];
+}
+
+/**
+ * A warning with free text in it (a hold reason, a decision): Deployer's warning() runs parse() on its message,
+ * which throws on `{{...}}` and would expand configuration into it.
+ */
+function rawWarning(string $message): void
+{
+    output()->writeln(
+        '<fg=yellow;options=bold>warning</> <comment>' . \Symfony\Component\Console\Formatter\OutputFormatter::escape($message) . '</comment>',
+    );
+}
+
+/**
+ * An info line with free text in it; see rawWarning().
+ */
+function rawInfo(string $message): void
+{
+    output()->writeln('<fg=green;options=bold>info</> ' . \Symfony\Component\Console\Formatter\OutputFormatter::escape($message));
 }
 
 // Health journal: one JSON event per line in {{deploy_path}}/.dep/journal, folded into one entry per deploy or
@@ -1080,4 +1131,53 @@ function journalEvent(string $what, callable $event): void
 function holdPath(): string
 {
     return '{{deploy_path}}/shared/.dep/production-hold';
+}
+
+/**
+ * The refusal message when the production hold stops this deploy, or null when it may go on.
+ */
+function holdRefusal(): ?string
+{
+    if (! test('[ -f ' . holdPath() . ' ]')) {
+        return null;
+    }
+
+    $hold = json_decode(run('cat ' . holdPath()), true);
+    $reason = is_array($hold) ? (string) ($hold['reason'] ?? '') : '';
+    $lane = optionString('lane');
+    $override = in_array(optionString('override_hold'), ['1', 'true'], true);
+
+    if (! holdBlocksDeploy(true, $lane, $override)) {
+        rawWarning('Production hold is set (' . $reason . '); this deploy passes because of ' . ($override ? 'override_hold' : 'lane=' . $lane) . '. The hold stays.');
+        return null;
+    }
+
+    return 'Production hold is set: ' . $reason . "\n"
+        . 'Only -o lane=security, -o lane=revert or an approved -o override_hold=1 deploy passes. A human clears the hold with lameco:hold:clear.';
+}
+
+/**
+ * A shell command that runs $command (with `$d` set to shared/.dep) while holding a mkdir mutex, so concurrent
+ * lameco:hold:set and lameco:hold:clear runs cannot interleave. A mutex older than five minutes is left over from
+ * a killed run and is taken over.
+ */
+function holdMutation(string $command): string
+{
+    return 'd={{deploy_path}}/shared/.dep; mkdir -p "$d"; i=0; '
+        . 'while ! mkdir "$d/production-hold.lock" 2>/dev/null; do '
+        . 'if [ -n "$(find "$d/production-hold.lock" -maxdepth 0 -mmin +5 2>/dev/null)" ]; then rmdir "$d/production-hold.lock"; continue; fi; '
+        . 'i=$((i+1)); if [ "$i" -gt 30 ]; then echo "The production hold is being changed by another run." >&2; exit 75; fi; sleep 1; '
+        . 'done; '
+        . 'trap \'rmdir "$d/production-hold.lock"\' EXIT; '
+        . $command;
+}
+
+/**
+ * Run a task with its before() and after() hooks, as `dep <task>` would; invoke() runs the task alone.
+ */
+function invokeWithHooks(string $taskName): void
+{
+    foreach (Deployer::get()->scriptManager->getTasks($taskName) as $task) {
+        invoke($task->getName());
+    }
 }

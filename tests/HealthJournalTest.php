@@ -6,11 +6,11 @@ namespace Deployer\Tests;
 
 use PHPUnit\Framework\TestCase;
 
-use function Deployer\extractErrorSignatures;
+use function Deployer\dbProbeFailure;
 use function Deployer\foldJournal;
 use function Deployer\holdBlocksDeploy;
+use function Deployer\isSecurityBoundary;
 use function Deployer\parseDbState;
-use function Deployer\parseLogBaseline;
 use function Deployer\unknownDeployTasks;
 
 final class HealthJournalTest extends TestCase
@@ -77,12 +77,43 @@ final class HealthJournalTest extends TestCase
     public function testFailureMarksTheUnfinishedDeploy(): void
     {
         $events = array_slice($this->deployEvents('7'), 0, 2);
-        $events[] = ['event' => 'deploy_failed', 'at' => 't'];
+        $events[] = ['event' => 'deploy_failed', 'release' => '7', 'at' => 't'];
 
         $entry = $this->foldOne($events);
 
         self::assertSame('failed', $entry['status']);
         self::assertSame('unknown', $entry['write']);
+    }
+
+    public function testFailureWithoutAReleaseDoesNotMarkAnotherDeploy(): void
+    {
+        // A deploy that failed before its snapshot (git, lock) has no release yet and wrote nothing. Its failure
+        // hook must not mark the deploy that is still running next to it.
+        $events = array_slice($this->deployEvents('7'), 0, 3);
+        $events[] = ['event' => 'deploy_failed', 'release' => null, 'at' => 't'];
+
+        self::assertSame('published', $this->foldOne($events)['status']);
+    }
+
+    public function testPublicationWithoutASnapshotIsAnUnknownWrite(): void
+    {
+        $events = [...$this->deployEvents('6'), ['event' => 'deploy_published', 'release' => '7', 'at' => 't', 'unbound' => true]];
+
+        $entry = $this->foldOne($events);
+
+        self::assertSame('7', $entry['release']);
+        self::assertSame('unknown', $entry['write']);
+    }
+
+    public function testSecurityBoundaryIsIndependentOfTheLane(): void
+    {
+        self::assertTrue(isSecurityBoundary('security', ''));
+        // A route-W release that carries a new security fix: still held by the hold, but a boundary.
+        self::assertTrue(isSecurityBoundary('weekly', '1'));
+        self::assertTrue(isSecurityBoundary('', 'true'));
+        self::assertFalse(isSecurityBoundary('weekly', ''));
+        self::assertFalse(isSecurityBoundary('revert', '0'));
+        self::assertTrue(holdBlocksDeploy(true, 'weekly', false));
     }
 
     public function testFailureDoesNotTouchAnEarlierFinishedDeploy(): void
@@ -137,6 +168,7 @@ final class HealthJournalTest extends TestCase
             "plugin\tformie\t2.1.0",
             "plugin\tseomatic\t3.0.12",
             "projectconfig\tabc",
+            "content\t120\t400\t2026-12-09 10:00:00",
         ]);
 
         self::assertSame([
@@ -147,6 +179,7 @@ final class HealthJournalTest extends TestCase
             'craft' => '5.0.0.20',
             'plugins' => ['formie' => '2.1.0', 'seomatic' => '3.0.12'],
             'project_config' => 'abc',
+            'content' => ['count' => 120, 'max_id' => 400, 'updated' => '2026-12-09 10:00:00'],
         ], parseDbState($output));
     }
 
@@ -155,34 +188,13 @@ final class HealthJournalTest extends TestCase
         self::assertNull(parseDbState("ERROR 1146 (42S02): Table 'db.info' doesn't exist"));
     }
 
-    public function testErrorSignaturesUseExceptionClassAndReleaseIndependentLocation(): void
+    public function testProbeFailureIsUnmeasuredWithItsReason(): void
     {
-        $log = implode("\n", [
-            '2026-12-09 13:55:22 [web.ERROR] [yii\base\ErrorException:1] yii\base\ErrorException: Maximum execution time of 30 seconds exceeded in /home/site/releases/41/vendor/composer/ClassLoader.php:429',
-            '2026-12-09 13:56:22 [web.ERROR] [yii\base\ErrorException:1] yii\base\ErrorException: Maximum execution time of 30 seconds exceeded in /home/site/releases/42/vendor/composer/ClassLoader.php:429',
-            '2026-12-09 13:57:00 [web.INFO] [application] Request handled in /home/site/releases/42/web/index.php:12',
-            '[09-Dec-2026 13:55:22 Europe/Amsterdam] PHP Fatal error:  Uncaught TypeError: x() in /home/site/releases/42/modules/Foo.php on line 7',
-            '2026-12-09 13:58:00 [web.ERROR] [yii\web\HttpException:404] yii\web\NotFoundHttpException: Template not found in /home/site/releases/42/vendor/craftcms/cms/src/web/Controller.php:12',
-            '2026-12-09 13:59:00 [queue.ERROR] [craft\db\Connection::open] SQLSTATE[HY000] [2002] Connection refused',
-        ]);
+        $output = "unmeasured\tconnection failed (code 2002)";
 
-        self::assertSame([
-            'TypeError @ releases/*/modules/Foo.php:7',
-            'craft\db\Connection::open',
-            'yii\base\ErrorException @ releases/*/vendor/composer/ClassLoader.php:429',
-        ], extractErrorSignatures($log));
-    }
-
-    public function testLogBaselineRecordsOffsetAndSignaturesPerFile(): void
-    {
-        $output = "@@lameco-log 120 /s/storage/logs/web-2026-12-09.log\n"
-            . "2026-12-09 13:59:00 [web.ERROR] [TypeError] TypeError: x in /s/releases/4/a.php:3\n"
-            . "@@lameco-log 0 /s/storage/logs/phperrors.log\n";
-
-        self::assertSame([
-            '/s/storage/logs/web-2026-12-09.log' => ['offset' => 120, 'signatures' => ['TypeError @ releases/*/a.php:3']],
-            '/s/storage/logs/phperrors.log' => ['offset' => 0, 'signatures' => []],
-        ], parseLogBaseline($output));
+        self::assertNull(parseDbState($output));
+        self::assertSame('connection failed (code 2002)', dbProbeFailure($output));
+        self::assertNull(dbProbeFailure("craft\t5.0.0.20"));
     }
 
     /**
