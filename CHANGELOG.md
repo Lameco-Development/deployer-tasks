@@ -9,26 +9,8 @@
 
 ### Features
 
-* deel web/formie-uploads niet meer en verwijder de webroot-waarschuwing ([7b6d133](https://github.com/Lameco-Development/deployer-tasks/commit/7b6d1338fd8781e4cb1917489fb08cd6586df65c))
-* handmatige rollback, deploy-journal en productie-hold ([6bf8df0](https://github.com/Lameco-Development/deployer-tasks/commit/6bf8df0c3d87dfcf71768832aba11f198aed7b63))
-* journal, schrijfwerkdetectie, lameco:rollback en production-hold ([c295b5a](https://github.com/Lameco-Development/deployer-tasks/commit/c295b5a43480e8186859766296fa1dca89ddbc4b))
-* minimale lameco:rollback voor alle projecttypen ([456d443](https://github.com/Lameco-Development/deployer-tasks/commit/456d44311d46273d387a759e5697680fae7a60c5))
-
-
-### Bug Fixes
-
-* bepaal migraties statisch en rol alleen terug naar een release die live stond ([ca1311d](https://github.com/Lameco-Development/deployer-tasks/commit/ca1311d20ac0cfd04a4f98d0d47de8aaa40b7b55))
-* houd probe-uitvoer binnen, sluit rollback-keten en publicatie strenger af ([472e298](https://github.com/Lameco-Development/deployer-tasks/commit/472e29899dbdf5380b3369054571dbb44d016ebd))
-* isoleer projectcode in de probe en eis gezond doel voor rollback ([56a10fd](https://github.com/Lameco-Development/deployer-tasks/commit/56a10fd13d960c8340ac2b1982a0c5cdda31c4a0))
-* laat bekende taken zonder database de migratie-uitkomst niet op unknown zetten ([aa86e8a](https://github.com/Lameco-Development/deployer-tasks/commit/aa86e8ae0f839b9dc374f62045fefa26cbde8f1c))
-* meet op de host zonder geheimen en sluit rollback strenger af ([8f37023](https://github.com/Lameco-Development/deployer-tasks/commit/8f37023ecccd8bc5e9cefa82fb8dde2d29f23d86))
-* neem de mutex met een noclobber-bestand in plaats van mkdir ([0be2746](https://github.com/Lameco-Development/deployer-tasks/commit/0be2746a9c041a39a892db3e56c93dcc64d3935d))
-* **rollback:** skip releases that never went live, aftercare per type, never stall or prompt ([1d20a1c](https://github.com/Lameco-Development/deployer-tasks/commit/1d20a1c62d6b4b2fa0a6c82b7bd16a341cda98c9))
-
-
-### Miscellaneous Chores
-
-* merge main (Formie-uploads niet meer uit de webroot) in feat/rollback-health ([11a1943](https://github.com/Lameco-Development/deployer-tasks/commit/11a19434878cf7d488d3668d9eb01e296cae0023))
+* deel web/formie-uploads niet meer en verwijder de webroot-waarschuwing ([#88](https://github.com/Lameco-Development/deployer-tasks/pull/88), [7b6d133](https://github.com/Lameco-Development/deployer-tasks/commit/7b6d1338fd8781e4cb1917489fb08cd6586df65c))
+* handmatige `lameco:rollback` voor Craft, Symfony, Kunstmaan en Laravel (Deployers eigen `rollback` met nazorg per projecttype, zonder weigerregels), een deploy-journal (één JSON-regel per deploy, `lameco:journal:last`) en een productie-hold (`lameco:hold:set`/`lameco:hold:clear`); een release die faalt vóór de switch krijgt `BAD_RELEASE` ([#87](https://github.com/Lameco-Development/deployer-tasks/pull/87), [6bf8df0](https://github.com/Lameco-Development/deployer-tasks/commit/6bf8df0c3d87dfcf71768832aba11f198aed7b63))
 
 ## [2.5.2](https://github.com/Lameco-Development/deployer-tasks/compare/2.5.1...2.5.2) (2026-12-02)
 
