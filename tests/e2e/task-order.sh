@@ -43,18 +43,13 @@ before "supervisor restarts before the previous release is removed" lameco:resta
 before "current_path is prepared before deploy:setup" lameco:prepare_current deploy:setup
 before "the hold is checked under the lock" deploy:lock lameco:hold:check
 before "the hold is checked before a release is created" lameco:hold:check deploy:release
-before "the snapshot sees the new code" deploy:update_code lameco:journal:snapshot
-before "assets are built before the DB state is measured" lameco:upload_assets lameco:journal:measure
-before "the DB state is measured before the switch" lameco:journal:measure deploy:symlink
-before "publication is recorded before the restarts" lameco:journal:published lameco:restart_php
-before "the rollback target is protected before cleanup" lameco:journal:protect deploy:cleanup
-before "the deploy is recorded as finished after crontab:sync" crontab:sync lameco:journal:finished
-before "the DB state is measured before the hold is checked again" lameco:journal:measure lameco:hold:recheck
+before "the journal learns the release under the lock" deploy:release lameco:journal:begin
+before "assets are built before the hold is checked again" lameco:upload_assets lameco:hold:recheck
 before "the hold is checked again right before the switch" lameco:hold:recheck deploy:symlink
-before "the publication mutex is released before anything else after the switch" lameco:hold:release lameco:journal:published
+before "the publication mutex is released right after the switch" lameco:hold:release lameco:restart_php
+before "the deploy is journaled after crontab:sync" crontab:sync lameco:journal:deploy
 
-# The same hooks in the Craft recipe: the snapshot must see the DB before any migration, the measurement after the
-# project config.
+# The migration step of each recipe is captured; the Symfony one runs before the last hold check.
 cat > deploy.php << PHP
 <?php
 namespace Deployer;
@@ -63,12 +58,25 @@ require '$root/src/tasks.php';
 localhost('staging');
 PHP
 tree="$("$dep" tree deploy 2>&1)"
+before "Craft: the capture starts before the migrations" lameco:migrations:capture craft:migrate/all
+before "Craft: the result is recorded after the migrations" craft:migrate/all lameco:migrations:record
+before "Craft: the result is recorded before the project config" lameco:migrations:record craft:project-config/apply
 
-before "Craft: the snapshot is taken before the migrations" lameco:journal:snapshot craft:migrate/all
-before "Craft: the snapshot is taken before composer can run scripts" lameco:journal:snapshot deploy:vendors
-before "Craft: the DB state is measured after the project config" craft:project-config/apply lameco:journal:measure
-before "Craft: the DB state is measured after garbage collection" craft:gc lameco:journal:measure
-before "Craft: the DB state is measured before the switch" lameco:journal:measure deploy:symlink
+rm craft
+mkdir -p bin src
+touch bin/console src/Kernel.php
+sed -i.bak 's#recipe/craftcms.php#recipe/symfony.php#' deploy.php
+tree="$("$dep" tree deploy 2>&1)"
+before "Symfony: the capture starts before the migrations" lameco:migrations:capture database:migrate
+before "Symfony: the result is recorded after the migrations" database:migrate lameco:migrations:record
+before "Symfony: the migrations run before the last hold check" lameco:migrations:record lameco:hold:recheck
+
+rm -r bin src
+touch artisan
+sed -i.bak 's#recipe/symfony.php#recipe/laravel.php#' deploy.php
+tree="$("$dep" tree deploy 2>&1)"
+before "Laravel: the capture starts before the migrations" lameco:migrations:capture artisan:migrate
+before "Laravel: the result is recorded after the migrations" artisan:migrate lameco:migrations:record
 
 if [ "$failed" -ne 0 ]; then
   printf '%s\n' "$tree"

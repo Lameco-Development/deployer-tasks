@@ -4,7 +4,7 @@
 set -uo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
-dep="$root/vendor/bin/dep"
+dep="${DEP:-$root/vendor/bin/dep}"
 warning='Formie-uploads staan nog in de webroot'
 failed=0
 
