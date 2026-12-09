@@ -276,9 +276,84 @@ final class RollbackDecisionTest extends TestCase
         self::assertFalse($this->decide($events)['allowed']);
     }
 
+    public function testRefusesWhenTheBadReleaseHasNoPublicationEvent(): void
+    {
+        $bad = $this->deploy('7', '6');
+        unset($bad[2]);
+
+        $decision = $this->decide([...$this->deploy('6'), ...array_values($bad)]);
+
+        self::assertFalse($decision['allowed']);
+    }
+
+    public function testRefusesWhenTheTargetHasNoPublicationEvent(): void
+    {
+        $target = $this->deploy('6');
+        unset($target[2]);
+
+        $decision = $this->decide([...array_values($target), ...$this->deploy('7', '6')]);
+
+        self::assertFalse($decision['allowed']);
+        self::assertStringContainsString('published', $decision['reason']);
+    }
+
+    public function testRefusesWhenAReleaseOnDiskBetweenTargetAndBadHasNoJournaledAttempt(): void
+    {
+        // Release 7 was created by a run the journal never saw (journal off, snapshot failed); it may have migrated.
+        $decision = $this->decide(
+            [...$this->deploy('6'), ...$this->deploy('8', '6')],
+            active: '8',
+            rollbackFrom: '8',
+            onDisk: ['6', '7', '8'],
+        );
+
+        self::assertFalse($decision['allowed']);
+        self::assertStringContainsString('release 7', $decision['reason']);
+    }
+
+    public function testRefusesWhenTheReleasesLogShowsAnUnjournaledAttemptInBetween(): void
+    {
+        $decision = $this->decide(
+            [...$this->deploy('6'), ...$this->deploy('8', '6')],
+            active: '8',
+            rollbackFrom: '8',
+            onDisk: ['6', '8'],
+            logged: ['5', '6', '7', '8'],
+        );
+
+        self::assertFalse($decision['allowed']);
+        self::assertStringContainsString('release 7', $decision['reason']);
+    }
+
+    public function testOlderReleasesWithoutJournalEntriesDoNotBlock(): void
+    {
+        $decision = $this->decide(
+            [...$this->deploy('6'), ...$this->deploy('7', '6')],
+            onDisk: ['4', '5', '6', '7'],
+            logged: ['3', '4', '5', '6', '7'],
+        );
+
+        self::assertTrue($decision['allowed'], $decision['reason']);
+    }
+
+    public function testNamedReleasesAreOrderedByTheReleasesLog(): void
+    {
+        $decision = $this->decide(
+            [...$this->deploy('alpha'), ...$this->deploy('gamma', 'alpha')],
+            active: 'gamma',
+            rollbackFrom: 'gamma',
+            onDisk: ['alpha', 'gamma'],
+            logged: ['alpha', 'beta', 'gamma'],
+        );
+
+        self::assertFalse($decision['allowed']);
+        self::assertStringContainsString('release beta', $decision['reason']);
+    }
+
     /**
      * @param list<array<string, mixed>> $events
      * @param list<string> $onDisk
+     * @param list<string> $logged
      * @return array{allowed: bool, reason: string, target: ?string}
      */
     private function decide(
@@ -287,8 +362,9 @@ final class RollbackDecisionTest extends TestCase
         string $rollbackFrom = '7',
         array $onDisk = ['6', '7'],
         ?array $currentDb = self::DB_STATE,
+        array $logged = [],
     ): array {
-        return rollbackDecision(foldJournal($events), $active, $rollbackFrom, $onDisk, $currentDb);
+        return rollbackDecision(foldJournal($events), $active, $rollbackFrom, $onDisk, $currentDb, $logged);
     }
 
     /**

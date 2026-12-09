@@ -17,17 +17,18 @@ failed=0
 check() { # description pass|stop expected-substring command...
   local description="$1" outcome="$2" expected="$3" output status
   shift 3
-  output="$("$@" 2>&1)"
+  "$@" > "$tmp/last-output.log" 2>&1
   status=$?
-  printf '%s\n' "$output" >> "$tmp/all-output.log"
+  cat "$tmp/last-output.log" >> "$tmp/all-output.log"
+  # grep reads a file, not a pipe: with pipefail, `printf | grep -q` fails on SIGPIPE when grep stops reading early.
   if { [ "$outcome" = pass ] && [ "$status" -eq 0 ]; } || { [ "$outcome" = stop ] && [ "$status" -ne 0 ]; }; then
-    if printf '%s' "$output" | grep -qF -- "$expected"; then
+    if grep -qF -- "$expected" "$tmp/last-output.log"; then
       echo "ok: $description"
       return
     fi
   fi
   echo "FAIL: $description (expected $outcome with [$expected], got exit $status)"
-  printf '%s\n' "$output" | tail -n 12
+  tail -n 12 "$tmp/last-output.log"
   failed=1
 }
 
@@ -75,7 +76,7 @@ mkdir -p "$tmp/bin"
 cat > "$tmp/craft-php" << SH
 #!/usr/bin/env bash
 case "\$*" in
-  *lameco-host-probe.php*) exec php "\$@" ;;
+  *lameco-host-probe*) exec php "\$@" ;;
 esac
 echo "\$*" >> "$tmp/php.log"
 case "\$*" in
@@ -132,7 +133,20 @@ if (getenv('E2E_WITH_GC') !== '1') {
     task('deploy', ['deploy:prepare', 'deploy:vendors', 'craft:clear-caches/compiled-classes', 'craft:migrate/all',
         'craft:project-config/apply', 'craft:clear-caches/all', 'deploy:publish']);
 }
-after('deploy:failed', 'deploy:unlock');
+// Like most projects; E2E_NO_FAIL_UNLOCK=1 runs a project without it.
+if (getenv('E2E_NO_FAIL_UNLOCK') !== '1') {
+    after('deploy:failed', 'deploy:unlock');
+}
+// Holds a deploy between its last hold check and the switch, for the overlap test.
+task('e2e:pause_before_switch', function () {
+    if (file_exists('$tmp/pause-before-switch')) {
+        touch('$tmp/paused');
+        for (\$i = 0; \$i < 600 && ! file_exists('$tmp/resume'); \$i++) {
+            usleep(100000);
+        }
+    }
+});
+after('lameco:hold:recheck', 'e2e:pause_before_switch');
 // A project's own cron job, added in a crontab:sync hook (like the Feed Me job of celsian-website).
 task('e2e:cron_hook', function () { run('touch $tmp/project-cron-hook'); });
 before('crontab:sync', 'e2e:cron_hook');
@@ -154,7 +168,8 @@ assert "release 1, the first deploy, has no measured state before migrations" "$
 assert "release 1 records the log baseline" -n "$(last_field logs | grep -F 'TypeError @ releases/*/modules/A.php:3')"
 assert "the log baseline holds no log text" -z "$(last_field logs | grep -F 'example.com')"
 assert "release 1 measured the content watermark" -n "$(last_field db_after | grep -F '"content":{"count":1')"
-check "release 2 deploys" pass "successfully deployed" "$dep" deploy production
+check "release 2 deploys" pass "successfully deployed" "$dep" deploy production -v
+assert "the unchanged host probe is not uploaded again" -z "$(grep -F 'lameco-host-probe' "$tmp/last-output.log" | grep -F 'base64 -d')"
 refresh
 assert "release 2 names release 1 as previous" "$(last_field previous_release)" = 1
 assert "release 2 records the git revision" -n "$(last_field sha)"
@@ -228,6 +243,36 @@ refresh
 assert "the stopped deploy is journaled as failed" "$(last_field status)" = failed
 check "the hold set during the deploy is cleared" pass "Production hold cleared" "$dep" lameco:hold:clear production
 
+touch "$tmp/hold-during-deploy"
+check "a hold set during the deploy stops publication without the project's unlock hook" stop "The release was not published" env E2E_NO_FAIL_UNLOCK=1 "$dep" deploy production
+rm -f "$tmp/hold-during-deploy"
+assert "the refused deploy released its lock itself" ! -f "$host/.dep/deploy.lock"
+assert "the refused deploy released the publication mutex" ! -d "$host/shared/.dep/production-hold.lock"
+check "that hold is cleared" pass "Production hold cleared" "$dep" lameco:hold:clear production
+
+# --- Two processes: a hold set while a deploy is between its last hold check and the switch.
+touch "$tmp/pause-before-switch"
+"$dep" deploy production > "$tmp/overlap-deploy.log" 2>&1 &
+deploy_pid=$!
+for _ in $(seq 1 600); do [ -f "$tmp/paused" ] && break; sleep 0.1; done
+assert "the deploy pauses between its hold check and the switch" -f "$tmp/paused"
+"$dep" lameco:hold:set production -o hold_reason="set during the switch" > "$tmp/overlap-hold.log" 2>&1 &
+hold_pid=$!
+sleep 4
+assert "hold:set waits while the deploy holds the publication mutex" ! -f "$host/shared/.dep/production-hold"
+touch "$tmp/resume"
+wait "$deploy_pid"
+deploy_status=$?
+wait "$hold_pid"
+hold_status=$?
+cat "$tmp/overlap-deploy.log" "$tmp/overlap-hold.log" >> "$tmp/all-output.log"
+rm -f "$tmp/pause-before-switch" "$tmp/paused" "$tmp/resume"
+assert "the paused deploy publishes" "$deploy_status" -eq 0
+assert "hold:set succeeds after the switch" "$hold_status" -eq 0
+assert "the hold is set after the switch" -f "$host/shared/.dep/production-hold"
+check "the next normal deploy is refused" stop "set during the switch" "$dep" deploy production
+check "the overlap hold is cleared" pass "Production hold cleared" "$dep" lameco:hold:clear production
+
 # --- Rollback target marked bad, and a failing step after the switch.
 check "a release deploys" pass "successfully deployed" "$dep" deploy production
 target="$(current)"
@@ -273,6 +318,22 @@ printf '%s' "$good_env" > "$host/shared/.env"
 check "a deploy with the recipe's craft:gc succeeds" pass "successfully deployed" env E2E_WITH_GC=1 "$dep" deploy production
 refresh
 assert "craft:gc makes its write work unknown" -n "$(last_field write_reasons | grep -F 'craft:gc')"
+
+# --- A config/db.php that prints the password and throws.
+mkdir -p "$tmp/repo/config"
+printf '%s\n' '<?php echo "password: " . getenv("CRAFT_DB_PASSWORD"); throw new RuntimeException("no db " . getenv("CRAFT_DB_PASSWORD"));' > "$tmp/repo/config/db.php"
+git -C "$tmp/repo" add config/db.php
+git -C "$tmp/repo" -c user.name=e2e -c user.email=e2e@example.com commit -q -m "noisy db config"
+check "a deploy whose config/db.php prints the password and throws still succeeds" pass "DB state not measured: config/db.php could not be evaluated" "$dep" deploy production -vvv
+assert "that output holds no password" -z "$(grep -F "$secret" "$tmp/last-output.log")"
+git -C "$tmp/repo" rm -q config/db.php
+git -C "$tmp/repo" -c user.name=e2e -c user.email=e2e@example.com commit -q -m "quiet again"
+
+# --- A journal that cannot be written does not fail the deploy, and its warning holds no command.
+chmod a-w "$host/.dep/journal"
+check "a deploy with an unwritable journal succeeds" pass "not recorded (RunException, exit code" "$dep" deploy production
+assert "the warning holds no command" -z "$(grep -F 'Health journal' "$tmp/last-output.log" | grep -F 'base64')"
+chmod u+w "$host/.dep/journal"
 
 assert "the DB password never appears in any output" -z "$(grep -F "$secret" "$tmp/all-output.log")"
 

@@ -211,6 +211,47 @@ final class HostProbeTest extends TestCase
         self::assertStringNotContainsString(self::SECRET, $output);
     }
 
+    public function testOutputOfAFailingDbConfigFileNeverLeavesTheProbe(): void
+    {
+        file_put_contents($this->dir . '/.env', 'CRAFT_DB_PASSWORD=' . self::SECRET . "\n");
+        file_put_contents(
+            $this->dir . '/config/db.php',
+            '<?php echo "password: " . getenv("CRAFT_DB_PASSWORD"); throw new RuntimeException(getenv("CRAFT_DB_PASSWORD"));',
+        );
+
+        self::assertSame("unmeasured\tconfig/db.php could not be evaluated\n", $this->runProbe('db-state', $this->dir));
+    }
+
+    public function testOutputOfTheAutoloaderAndShutdownFunctionsNeverLeavesTheProbe(): void
+    {
+        $this->craftDatabase('sqlite:' . $this->dir . '/craft.sqlite', '');
+        file_put_contents($this->dir . '/.env', "CRAFT_DB_DSN=sqlite:{$this->dir}/craft.sqlite\nCRAFT_DB_PASSWORD=" . self::SECRET . "\n");
+        mkdir($this->dir . '/vendor');
+        file_put_contents(
+            $this->dir . '/vendor/autoload.php',
+            '<?php echo getenv("CRAFT_DB_PASSWORD"); register_shutdown_function(function () { echo getenv("CRAFT_DB_PASSWORD"); });',
+        );
+        file_put_contents(
+            $this->dir . '/config/db.php',
+            '<?php print getenv("CRAFT_DB_PASSWORD"); return ["dsn" => getenv("CRAFT_DB_DSN"), "password" => getenv("CRAFT_DB_PASSWORD")];',
+        );
+
+        $output = $this->runProbe('db-state', $this->dir);
+
+        self::assertStringStartsWith("migration\t", $output);
+        self::assertStringContainsString("craft\t5.0.0.20\n", $output);
+        self::assertStringNotContainsString(self::SECRET, $output);
+    }
+
+    public function testUnprintableValuesInCraftTablesAreNotPassedOn(): void
+    {
+        $pdo = $this->craftDatabase('sqlite:' . $this->dir . '/craft.sqlite', '');
+        $pdo->exec("UPDATE plugins SET handle = 'formie' || char(10) || 'injected'");
+        file_put_contents($this->dir . '/.env', "CRAFT_DB_DSN=sqlite:{$this->dir}/craft.sqlite\n");
+
+        self::assertStringStartsWith("unmeasured\t", dbState($this->dir, []));
+    }
+
     public function testDbConfigFileSeesTheReleaseEnv(): void
     {
         $this->craftDatabase('sqlite:' . $this->dir . '/craft.sqlite', 'c3_');
@@ -252,6 +293,21 @@ final class HostProbeTest extends TestCase
         ], extractErrorSignatures($log));
     }
 
+    public function testHttpExceptionsWithoutAStatusCodeCountUnlessTheyAreRecognisably4xx(): void
+    {
+        $log = implode("\n", [
+            '2026-12-09 13:58:00 [web.ERROR] [application] yii\web\BadGatewayHttpException: upstream in /h/releases/4/modules/A.php:9',
+            '2026-12-09 13:58:01 [web.ERROR] [application] yii\web\HttpException: odd in /h/releases/4/modules/B.php:2',
+            '2026-12-09 13:58:02 [web.ERROR] [application] yii\web\NotFoundHttpException: missing in /h/releases/4/modules/C.php:1',
+            '2026-12-09 13:58:03 [web.ERROR] [application] yii\web\TooManyRequestsHttpException: slow down in /h/releases/4/modules/D.php:1',
+        ]);
+
+        self::assertSame([
+            'yii\web\BadGatewayHttpException @ releases/*/modules/A.php:9',
+            'yii\web\HttpException @ releases/*/modules/B.php:2',
+        ], extractErrorSignatures($log));
+    }
+
     public function testLogBaselineRecordsOffsetAndSignaturesButNoLogText(): void
     {
         $web = $this->dir . '/web.log';
@@ -266,6 +322,21 @@ final class HostProbeTest extends TestCase
             $empty => ['offset' => 0, 'signatures' => []],
         ], $baseline);
         self::assertStringNotContainsString('example.com', (string) json_encode($baseline));
+    }
+
+    /**
+     * Run host-probe.php as the deploy does (display_errors off) and return only its stdout.
+     */
+    private function runProbe(string ...$arguments): string
+    {
+        $command = [PHP_BINARY, '-d', 'display_errors=0', __DIR__ . '/../src/host-probe.php', ...$arguments];
+        $process = proc_open($command, [1 => ['pipe', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes);
+        self::assertIsResource($process);
+        $stdout = (string) stream_get_contents($pipes[1]);
+        fclose($pipes[1]);
+        proc_close($process);
+
+        return $stdout;
     }
 
     private function craftDatabase(string $dsn, string $prefix): PDO

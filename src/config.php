@@ -168,5 +168,7 @@ set('lameco_journal_allowed_tasks', [
     'lameco:warn_webroot_formie_uploads',
     'lameco:hold:check',
     'lameco:hold:recheck',
+    'lameco:hold:release',
+    'lameco:hold:unlock_refused',
     'lameco:journal:*',
 ]);

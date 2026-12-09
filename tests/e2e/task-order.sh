@@ -51,6 +51,7 @@ before "the rollback target is protected before cleanup" lameco:journal:protect 
 before "the deploy is recorded as finished after crontab:sync" crontab:sync lameco:journal:finished
 before "the DB state is measured before the hold is checked again" lameco:journal:measure lameco:hold:recheck
 before "the hold is checked again right before the switch" lameco:hold:recheck deploy:symlink
+before "the publication mutex is released before anything else after the switch" lameco:hold:release lameco:journal:published
 
 # The same hooks in the Craft recipe: the snapshot must see the DB before any migration, the measurement after the
 # project config.

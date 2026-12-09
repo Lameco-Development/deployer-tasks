@@ -10,7 +10,8 @@ declare(strict_types=1);
  *
  * It exists so that nothing secret or personal passes through Deployer: the DB credentials stay on the host (a
  * command or its output would be printed with -v, and a failing command's message lands in the CI log), and log
- * lines with request data never leave it, only their signatures.
+ * lines with request data never leave it, only their signatures. Its stdout carries only validated measurement
+ * fields or fixed failure codes: whatever the release's autoloader or config/db.php prints is discarded.
  *
  * Written for PHP 7.4 and later, because it runs on the host's PHP, not on the PHP that runs Deployer.
  */
@@ -241,17 +242,27 @@ function dbStateLines(PDO $pdo, string $driver, string $prefix): array
     };
 
     $lines = [];
+    // Values are printed as tab-separated fields; anything that could break a line or is not plain ASCII is not
+    // passed on, so no table can smuggle text into the deploy log.
+    $field = function ($value): string {
+        $value = (string) $value;
+        if (! preg_match('/^[\x20-\x7E]{0,255}$/', $value)) {
+            throw new ProbeFailure('unexpected value in Craft tables');
+        }
+
+        return $value;
+    };
     foreach ($pdo->query('SELECT ' . $q('track') . ', COUNT(*), MAX(' . $q('name') . ') FROM ' . $table('migrations')
         . ' GROUP BY ' . $q('track') . ' ORDER BY ' . $q('track'))->fetchAll(PDO::FETCH_NUM) as $row) {
-        $lines[] = "migration\t" . $row[0] . "\t" . $row[1] . "\t" . $row[2];
+        $lines[] = "migration\t" . $field($row[0]) . "\t" . (int) $row[1] . "\t" . $field($row[2]);
     }
 
     $schemaVersion = $pdo->query('SELECT ' . $q('schemaVersion') . ' FROM ' . $table('info'))->fetchColumn();
-    $lines[] = "craft\t" . ($schemaVersion === false ? '' : $schemaVersion);
+    $lines[] = "craft\t" . ($schemaVersion === false ? '' : $field($schemaVersion));
 
     foreach ($pdo->query('SELECT ' . $q('handle') . ', ' . $q('schemaVersion') . ' FROM ' . $table('plugins')
         . ' ORDER BY ' . $q('handle'))->fetchAll(PDO::FETCH_NUM) as $row) {
-        $lines[] = "plugin\t" . $row[0] . "\t" . $row[1];
+        $lines[] = "plugin\t" . $field($row[0]) . "\t" . $field($row[1]);
     }
 
     // Hashed here, row by row: MariaDB's GROUP_CONCAT silently truncates at max_allowed_packet, which would make
@@ -266,7 +277,7 @@ function dbStateLines(PDO $pdo, string $driver, string $prefix): array
     // Every entry, asset, user, Formie submission or Commerce order is an element: a watermark over elements shows
     // content written after publication, by editors or by the release's own web, cron or queue code.
     $content = $pdo->query('SELECT COUNT(*), MAX(' . $q('id') . '), MAX(' . $q('dateUpdated') . ') FROM ' . $table('elements'))->fetch(PDO::FETCH_NUM);
-    $lines[] = "content\t" . $content[0] . "\t" . $content[1] . "\t" . $content[2];
+    $lines[] = "content\t" . (int) $content[0] . "\t" . ($content[1] === null ? '' : (int) $content[1]) . "\t" . $field($content[2]);
 
     return $lines;
 }
@@ -303,13 +314,15 @@ function dbState(string $releaseDir, array $processEnv): string
         limitStatements($pdo, $connection['driver']);
         try {
             return implode("\n", dbStateLines($pdo, $connection['driver'], $connection['prefix'])) . "\n";
+        } catch (ProbeFailure $failure) {
+            throw $failure;
         } catch (Throwable $exception) {
             throw new ProbeFailure('query failed (code ' . preg_replace('/[^A-Za-z0-9]/', '', (string) $exception->getCode()) . ')');
         }
     } catch (ProbeFailure $failure) {
         return "unmeasured\t" . $failure->getMessage() . "\n";
     } catch (Throwable $exception) {
-        return "unmeasured\t" . get_class($exception) . "\n";
+        return "unmeasured\tunexpected " . preg_replace('/[^A-Za-z0-9_]/', '', (new \ReflectionClass($exception))->getShortName()) . "\n";
     }
 }
 
@@ -330,6 +343,10 @@ function loadDbConfigFile(string $releaseDir, array $dotenv): array
         }
     }
 
+    // Both files are project code: what they print (a debug echo of the password, a notice) is discarded here,
+    // and main() discards anything printed later, by their shutdown functions or destructors.
+    $level = ob_get_level();
+    ob_start();
     try {
         if (is_file($releaseDir . '/vendor/autoload.php')) {
             require_once $releaseDir . '/vendor/autoload.php';
@@ -339,6 +356,10 @@ function loadDbConfigFile(string $releaseDir, array $dotenv): array
         })($releaseDir . '/config/db.php');
     } catch (Throwable $exception) {
         throw new ProbeFailure('config/db.php could not be evaluated');
+    } finally {
+        while (ob_get_level() > $level) {
+            ob_end_clean();
+        }
     }
 
     if (is_object($config) && ! is_callable($config)) {
@@ -374,8 +395,8 @@ function limitStatements(PDO $pdo, string $driver): void
  * Error signatures in a log excerpt: exception class (or log category) plus file:line.
  *
  * Paths are made independent of the release directory, so the same error before and after a deploy has the same
- * signature. 4xx errors (`yii\web\HttpException` with a 4xx code and its 4xx subclasses) are left out: a missing
- * page is not a broken release. 5xx HTTP exceptions count.
+ * signature. 4xx errors (`yii\web\HttpException` with a 4xx code, or a recognisable 4xx class without one) are left
+ * out: a missing page is not a broken release. Every other HTTP exception counts.
  *
  * @return list<string> Sorted, unique signatures.
  */
@@ -426,8 +447,13 @@ function isClientError(string $line): bool
         return $match[1][0] === '4';
     }
 
-    // No status code in the line: only the known server-error classes count.
-    return ! preg_match('/\b(?:ServerErrorHttpException|ServiceUnavailableHttpException)\b/', $line);
+    // No status code in the line: only the recognisable 4xx classes are left out; any other HttpException
+    // (BadGatewayHttpException, a project's own subclass, a bare HttpException) counts as an error.
+    return (bool) preg_match(
+        '/\b(?:BadRequest|Unauthorized|Forbidden|NotFound|MethodNotAllowed|NotAcceptable|Conflict|Gone|UnsupportedMediaType'
+        . '|RangeNotSatisfiable|UnprocessableEntity|TooManyRequests)HttpException\b/',
+        $line,
+    );
 }
 
 /**
@@ -465,15 +491,24 @@ function logBaseline(array $files): array
 /**
  * @param list<string> $argv
  */
+/**
+ * Writes its result straight to STDOUT: the output buffer opened below swallows everything else, so that is the
+ * only thing that reaches Deployer.
+ */
 function main(array $argv): int
 {
     $mode = $argv[1] ?? '';
     if ($mode === 'db-state') {
-        echo dbState((string) ($argv[2] ?? ''), getenv());
+        fwrite(STDOUT, dbState((string) ($argv[2] ?? ''), getenv()));
         return 0;
     }
     if ($mode === 'log-baseline') {
-        echo json_encode(logBaseline(array_slice($argv, 2)), JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE) . "\n";
+        try {
+            $baseline = logBaseline(array_slice($argv, 2));
+        } catch (Throwable $exception) {
+            $baseline = [];
+        }
+        fwrite(STDOUT, json_encode($baseline, JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE) . "\n");
         return 0;
     }
     fwrite(STDERR, "Usage: host-probe.php db-state <release dir> | log-baseline <file>...\n");
@@ -484,5 +519,14 @@ function main(array $argv): int
 // Only when run as a script on the host; functions.php and the tests load this file for its functions.
 if (PHP_SAPI === 'cli' && isset($_SERVER['argv'][0]) && realpath($_SERVER['argv'][0]) === __FILE__) {
     ini_set('display_errors', '0');
+    // Discards all printed output until the process ends, shutdown functions and destructors of project code
+    // included. Not removable, so project code that calls ob_end_flush() or ob_get_clean() cannot unwrap it.
+    ob_start(
+        static function (): string {
+            return '';
+        },
+        0,
+        PHP_OUTPUT_HANDLER_CLEANABLE | PHP_OUTPUT_HANDLER_FLUSHABLE,
+    );
     exit(main($_SERVER['argv']));
 }

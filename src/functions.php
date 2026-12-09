@@ -625,7 +625,8 @@ function parseDbState(string $output): ?array
         'content' => null,
     ];
 
-    foreach (preg_split('/\r?\n/', trim($output)) as $line) {
+    // Only line breaks: the content line of an empty elements table ends in two empty columns (`content\t0\t\t`).
+    foreach (preg_split('/\r?\n/', trim($output, "\r\n")) as $line) {
         $columns = explode("\t", $line);
         switch ($columns[0]) {
             case 'migration':
@@ -718,7 +719,7 @@ function dbStateDifferences(array $before, array $after): array
  *
  * Each deploy entry gets a write verdict: `yes` when the DB state differs after migrations and project config,
  * `unknown` when that could not be shown (state not measured, a task outside the allowlist ran, the deploy did not
- * finish), and `none` only when all of that is shown. Unknown counts as a write for every decision.
+ * finish, no publication event), and `none` only when all of that is shown. Unknown counts as a write for every decision.
  *
  * @param list<array<string, mixed>> $events
  * @return list<array<string, mixed>>
@@ -833,6 +834,8 @@ function deployWriteVerdict(array $entry): array
     }
     if (! empty($entry['unbound'])) {
         $reasons[] = 'release was published without a journal snapshot';
+    } elseif (empty($entry['published'])) {
+        $reasons[] = 'release was never journaled as published';
     }
 
     return [$reasons === [] ? 'none' : 'unknown', $reasons];
@@ -852,10 +855,17 @@ function deployWriteVerdict(array $entry): array
  * @param string                     $rollbackFrom   Release the caller judged bad (`-o rollback_from=`).
  * @param list<string>               $releasesOnDisk Directories under releases/.
  * @param array|null                 $currentDb      DB state measured now; null when it could not be measured.
+ * @param list<string>               $releasesLogged Release names from Deployer's .dep/releases_log, oldest first.
  * @return array{allowed: bool, reason: string, target: ?string}
  */
-function rollbackDecision(array $entries, string $activeRelease, string $rollbackFrom, array $releasesOnDisk, ?array $currentDb): array
-{
+function rollbackDecision(
+    array $entries,
+    string $activeRelease,
+    string $rollbackFrom,
+    array $releasesOnDisk,
+    ?array $currentDb,
+    array $releasesLogged = [],
+): array {
     $refuse = fn (string $reason): array => [
         'allowed' => false,
         'reason' => $reason,
@@ -918,6 +928,9 @@ function rollbackDecision(array $entries, string $activeRelease, string $rollbac
     if ($targetIndex === null || $entries[$targetIndex]['status'] !== 'succeeded') {
         return $refuse('Release ' . $target . ' has no finished deploy in the journal, so it is not known to be healthy.');
     }
+    if (empty($entries[$targetIndex]['published']) || ! empty($entries[$targetIndex]['unbound'])) {
+        return $refuse('Release ' . $target . ' was never journaled as published, so it is not known to have run.');
+    }
 
     $targetDb = $entries[$targetIndex]['db_after'] ?? null;
     $badStart = $bad['db_before'] ?? null;
@@ -949,6 +962,34 @@ function rollbackDecision(array $entries, string $activeRelease, string $rollbac
         }
     }
 
+    // A release created between the two that the journal has no attempt for came from a run it never saw (journal
+    // off, snapshot failed, `--start-from`): that run may have migrated.
+    $journaled = [];
+    foreach ($entries as $entry) {
+        if ($entry['type'] === 'deploy') {
+            $journaled[(string) $entry['release']] = true;
+        }
+    }
+    foreach (array_unique([...$releasesOnDisk, ...$releasesLogged]) as $release) {
+        $release = (string) $release;
+        if (isset($journaled[$release]) || $release === $target || $release === $rollbackFrom) {
+            continue;
+        }
+        $afterTarget = compareReleases($release, $target, $releasesLogged);
+        $beforeBad = compareReleases($release, $rollbackFrom, $releasesLogged);
+        if ($afterTarget === null || $beforeBad === null) {
+            return $refuse(sprintf('Release %s is not in the journal and cannot be ordered against releases %s and %s.', $release, $target, $rollbackFrom));
+        }
+        if ($afterTarget > 0 && $beforeBad < 0) {
+            return $refuse(sprintf(
+                'The journal has no deploy attempt for release %s, between %s and %s; it may have written to the database.',
+                $release,
+                $target,
+                $rollbackFrom,
+            ));
+        }
+    }
+
     if (! in_array($target, $releasesOnDisk, true)) {
         return $refuse('releases/' . $target . ' no longer exists on the host.');
     }
@@ -969,6 +1010,23 @@ function rollbackDecision(array $entries, string $activeRelease, string $rollbac
         'reason' => 'Rolling back from ' . $rollbackFrom . ' to ' . $target . '.',
         'target' => $target,
     ];
+}
+
+/**
+ * Order of two releases: by number when both names are numbers (Deployer's default release_name), otherwise by
+ * their place in the releases log. Null when they cannot be ordered.
+ *
+ * @param list<string> $releasesLogged
+ */
+function compareReleases(string $a, string $b, array $releasesLogged): ?int
+{
+    if (ctype_digit($a) && ctype_digit($b)) {
+        return (int) $a <=> (int) $b;
+    }
+    $positionA = array_search($a, $releasesLogged, true);
+    $positionB = array_search($b, $releasesLogged, true);
+
+    return $positionA === false || $positionB === false ? null : $positionA <=> $positionB;
 }
 
 /**
@@ -996,12 +1054,27 @@ function deployTaskNames(): array
  * Append one event to {{deploy_path}}/.dep/journal.
  *
  * The line travels base64-encoded: run() would otherwise expand `{{...}}` in log signatures, and the shell would
- * interpret quotes in them.
+ * interpret quotes in them. Appends and rotation share the journal mutex: the finished and failed events are
+ * written after deploy:unlock, when the next deploy may already be rotating the journal.
  */
 function appendJournal(array $event): void
 {
     $line = json_encode($event, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR) . "\n";
-    run('mkdir -p {{deploy_path}}/.dep && printf %s ' . escapeshellarg(base64_encode($line)) . ' | base64 -d >> {{deploy_path}}/.dep/journal');
+    run('mkdir -p {{deploy_path}}/.dep && ' . mutexCommand(
+        '{{deploy_path}}/.dep/journal.lock',
+        'printf %s ' . escapeshellarg(base64_encode($line)) . ' | base64 -d >> {{deploy_path}}/.dep/journal',
+    ));
+}
+
+/**
+ * Keep the journal at 1,000 to 2,000 events, under the journal mutex.
+ */
+function rotateJournal(): void
+{
+    run('mkdir -p {{deploy_path}}/.dep && ' . mutexCommand(
+        '{{deploy_path}}/.dep/journal.lock',
+        'cd {{deploy_path}}/.dep && if [ -f journal ] && [ "$(wc -l < journal)" -gt 2000 ]; then tail -n 1000 journal > journal.tmp && mv journal.tmp journal; fi',
+    ));
 }
 
 /**
@@ -1024,19 +1097,27 @@ function readJournal(): array
 }
 
 /**
- * Run host-probe.php on the host. The script travels base64-encoded with the command; the arguments are passed
- * as shell words (callers quote them). Output is whatever the probe prints: never credentials or log lines.
+ * Run host-probe.php on the host; the arguments are passed as shell words (callers quote them). Output is only
+ * what the probe validated: never credentials or log lines.
+ *
+ * The script is stored under its own hash, so it is uploaded once per version instead of with every call (about
+ * 20 KB of base64 in each command, printed with -v). The upload replaces older versions atomically.
  */
 function runHostProbe(string $arguments): string
 {
-    $script = file_get_contents(__DIR__ . '/host-probe.php');
-    $path = '{{deploy_path}}/.dep/lameco-host-probe.php';
+    $script = (string) file_get_contents(__DIR__ . '/host-probe.php');
+    $name = 'lameco-host-probe-' . substr(hash('sha256', $script), 0, 16) . '.php';
+    $path = '{{deploy_path}}/.dep/' . $name;
 
-    return run(
-        'mkdir -p {{deploy_path}}/.dep && printf %s ' . escapeshellarg(base64_encode((string) $script)) . ' | base64 -d > ' . $path
-        . ' && {{bin/php}} -d display_errors=0 ' . $path . ' ' . $arguments . ' 2>/dev/null',
-        timeout: 60,
-    );
+    if (! test('[ -f ' . $path . ' ]')) {
+        run(
+            'mkdir -p {{deploy_path}}/.dep && printf %s ' . escapeshellarg(base64_encode($script)) . ' | base64 -d > ' . $path . '.tmp.$$'
+            . ' && mv ' . $path . '.tmp.$$ ' . $path
+            . ' && find {{deploy_path}}/.dep -maxdepth 1 -name \'lameco-host-probe*.php\' ! -name ' . escapeshellarg($name) . ' -exec rm -f {} +',
+        );
+    }
+
+    return run('{{bin/php}} -d display_errors=0 ' . $path . ' ' . $arguments . ' 2>/dev/null', timeout: 60);
 }
 
 /**
@@ -1124,8 +1205,24 @@ function journalEvent(string $what, callable $event): void
     try {
         appendJournal($event());
     } catch (\Throwable $exception) {
-        warning('Health journal: ' . $what . ' not recorded: ' . $exception->getMessage());
+        // Not warning() and not the message: warning() parses `{{...}}` and would throw on it, and the message of a
+        // failed run() holds the command and its output.
+        rawWarning('Health journal: ' . $what . ' not recorded (' . failureSummary($exception) . ').');
     }
+}
+
+/**
+ * What failed, without the exception message: the class, and the exit code of a failed command. A message can
+ * hold a command's output, and with it whatever a project printed.
+ */
+function failureSummary(\Throwable $exception): string
+{
+    $summary = new \ReflectionClass($exception)->getShortName();
+    if ($exception instanceof \Deployer\Exception\RunException) {
+        $summary .= ', exit code ' . $exception->getExitCode();
+    }
+
+    return $summary;
 }
 
 function holdPath(): string
@@ -1157,19 +1254,43 @@ function holdRefusal(): ?string
 }
 
 /**
- * A shell command that runs $command (with `$d` set to shared/.dep) while holding a mkdir mutex, so concurrent
- * lameco:hold:set and lameco:hold:clear runs cannot interleave. A mutex older than five minutes is left over from
+ * A shell command that runs $command while holding the mkdir mutex $lockDir (a shell word), and releases it when
+ * the command ends. Gives up with exit code 75 after 30 seconds; a mutex older than five minutes is left over from
  * a killed run and is taken over.
+ */
+function mutexCommand(string $lockDir, string $command): string
+{
+    return acquireMutexCommand($lockDir) . 'trap \'rm -rf "$l"\' EXIT; ' . $command;
+}
+
+/**
+ * The first half of mutexCommand(): takes the mutex and leaves it taken, with `$l` set to its path.
+ */
+function acquireMutexCommand(string $lockDir): string
+{
+    return 'l=' . $lockDir . '; i=0; '
+        . 'while ! mkdir "$l" 2>/dev/null; do '
+        . 'if [ -n "$(find "$l" -maxdepth 0 -mmin +5 2>/dev/null)" ]; then rm -rf "$l"; continue; fi; '
+        . 'i=$((i+1)); if [ "$i" -gt 30 ]; then echo "$l is held by another run." >&2; exit 75; fi; sleep 1; '
+        . 'done; ';
+}
+
+/**
+ * The publication mutex: lameco:hold:set and lameco:hold:clear take it for their change, and a deploy holds it
+ * from its last hold check until deploy:symlink is done, so a hold is either seen by that check or set after the
+ * switch.
+ */
+function holdLockPath(): string
+{
+    return '{{deploy_path}}/shared/.dep/production-hold.lock';
+}
+
+/**
+ * A shell command that runs $command (with `$d` set to shared/.dep) under the publication mutex.
  */
 function holdMutation(string $command): string
 {
-    return 'd={{deploy_path}}/shared/.dep; mkdir -p "$d"; i=0; '
-        . 'while ! mkdir "$d/production-hold.lock" 2>/dev/null; do '
-        . 'if [ -n "$(find "$d/production-hold.lock" -maxdepth 0 -mmin +5 2>/dev/null)" ]; then rmdir "$d/production-hold.lock"; continue; fi; '
-        . 'i=$((i+1)); if [ "$i" -gt 30 ]; then echo "The production hold is being changed by another run." >&2; exit 75; fi; sleep 1; '
-        . 'done; '
-        . 'trap \'rmdir "$d/production-hold.lock"\' EXIT; '
-        . $command;
+    return 'd={{deploy_path}}/shared/.dep; mkdir -p "$d"; ' . mutexCommand(holdLockPath(), $command);
 }
 
 /**

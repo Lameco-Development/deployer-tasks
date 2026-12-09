@@ -183,6 +183,25 @@ final class HealthJournalTest extends TestCase
         ], parseDbState($output));
     }
 
+    public function testEmptyElementsTableStillYieldsAContentWatermark(): void
+    {
+        // The probe prints `content<TAB>0<TAB><TAB>` for an empty table: the trailing empty columns are values.
+        $state = parseDbState("craft\t5.0.0.20\nprojectconfig\tabc\ncontent\t0\t\t\n");
+
+        self::assertSame(['count' => 0, 'max_id' => null, 'updated' => null], $state['content'] ?? null);
+    }
+
+    public function testDeployWithoutAPublicationEventIsAnUnknownWrite(): void
+    {
+        $events = $this->deployEvents('7');
+        unset($events[2]); // deploy_published lost (journal I/O failed right after the switch)
+
+        $entry = $this->foldOne(array_values($events));
+
+        self::assertSame('unknown', $entry['write']);
+        self::assertStringContainsString('published', implode('; ', $entry['write_reasons']));
+    }
+
     public function testDbStateWithoutCraftInfoIsUnmeasured(): void
     {
         self::assertNull(parseDbState("ERROR 1146 (42S02): Table 'db.info' doesn't exist"));
