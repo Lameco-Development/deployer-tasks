@@ -15,7 +15,7 @@ jobs:
       matrix:
         # The locked Deployer 8, and the oldest Deployer 7 line the projects still run.
         deployer: ["locked", "7.5.12"]
-    # The journal, rollback and hold end-to-end test runs some 40 real deploys of the Craft, Symfony and Laravel
+    # The journal, rollback and hold end-to-end test runs some 25 real deploys of the Craft, Symfony, Kunstmaan and Laravel
     # recipes, of about 7 seconds each.
     timeout-minutes: 20
     steps:

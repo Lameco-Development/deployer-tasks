@@ -46,19 +46,16 @@ before "the hold is checked before a release is created" lameco:hold:check deplo
 before "the journal learns the release under the lock" deploy:release lameco:journal:begin
 before "assets are built before the hold is checked again" lameco:upload_assets lameco:hold:recheck
 before "the hold is checked again right before the switch" lameco:hold:recheck deploy:symlink
-before "the publication mutex is released right after the switch" lameco:hold:release lameco:restart_php
 before "the deploy is journaled after crontab:sync" crontab:sync lameco:journal:deploy
 
 before "the release counts as published right after the switch" deploy:symlink lameco:journal:published
-before "the release counts as published before anything else after the switch" lameco:journal:published lameco:hold:release
+before "the release counts as published before the restarts" lameco:journal:published lameco:restart_php
 
-# Each recipe: the migration files are compared after composer install, before the last hold check (outside the
-# publication mutex) and while current still points at the live release.
+# Each recipe: the hold is checked again after the recipe's own steps (migrations included), right before the switch.
 recipe_checks() { # recipe name
   tree="$("$dep" tree deploy 2>&1)"
-  before "$1: migrations are detected after composer install" deploy:vendors lameco:migrations:detect
-  before "$1: migrations are detected before the last hold check" lameco:migrations:detect lameco:hold:recheck
-  before "$1: migrations are detected before the switch" lameco:migrations:detect deploy:symlink
+  before "$1: the hold is checked again after composer install" deploy:vendors lameco:hold:recheck
+  before "$1: the hold is checked again right before the switch" lameco:hold:recheck deploy:symlink
 }
 cat > deploy.php << PHP
 <?php

@@ -114,8 +114,3 @@ set('lameco_supervisor_configs', ['{{http_user}}.conf']);
 
 set('lameco_restart_php', true);
 set('lameco_php_config', 'php-fpm-{{http_user}}.service');
-
-// Journal of deploys and rollbacks in {{deploy_path}}/.dep/journal, which lameco:rollback decides from. On for every
-// project type: it only appends a line per deploy, and its I/O never fails a deploy. Turn it off with
-// set('lameco_journal', false); lameco:rollback then refuses every rollback.
-set('lameco_journal', true);

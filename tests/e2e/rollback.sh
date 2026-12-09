@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 # End-to-end check of the journal, lameco:rollback and the production hold with real `dep deploy` runs of the Craft,
-# Symfony and Laravel recipes against localhost. The "server" is a directory per project; php, composer, crontab,
-# sudo and supervisorctl are fakes. Migrations are migration files committed to the project's repository
-# (add_migration); the fake php only fails the migration command when $dir/migrate-mode says "fail". Symfony and
-# Laravel deploy over a fake ssh (it runs the command in bash on this machine, with HOME set to the project
-# directory) to '~/host', a path the remote shell must expand, as on Laméco hosts.
+# Symfony, Kunstmaan and Laravel recipes against localhost. The "server" is a directory per project; php, composer,
+# crontab, sudo and supervisorctl are fakes. The fake php only fails the migration command when $dir/migrate-mode
+# says "fail". Symfony, Kunstmaan and Laravel deploy over a fake ssh (it runs the command in bash on this machine,
+# with HOME set to the project directory) to '~/host', a path the remote shell must expand, as on Laméco hosts.
 # Usage: bash tests/e2e/rollback.sh (after composer install). DEP=/path/to/dep runs it with another Deployer.
 set -uo pipefail
 
@@ -52,7 +51,7 @@ last_field() { # field -> that field of the last journal line
 
 current() { basename "$(readlink "$host/current")"; }
 
-setup() { # craftcms|symfony|laravel absolute|home -> a project in $tmp/<type>; sets dir, host and the working directory
+setup() { # craftcms|symfony|kunstmaan|laravel absolute|home -> a project in $tmp/<type>; sets dir, host and the working directory
   local type="$1" style="$2" recipe deploy_path
   dir="$tmp/$type"
   host="$dir/host"
@@ -90,8 +89,9 @@ SH
   git init -q "$dir/repo"
   case "$type" in
     craftcms) recipe=craftcms; touch "$dir/repo/craft" "$dir/app/craft" ;;
-    symfony) recipe=symfony; mkdir -p "$dir/repo/bin" "$dir/app/bin" "$dir/app/src"
-      touch "$dir/repo/bin/console" "$dir/app/bin/console" "$dir/app/src/Kernel.php" ;;
+    symfony|kunstmaan) recipe=symfony; mkdir -p "$dir/repo/bin" "$dir/app/bin" "$dir/app/src"
+      touch "$dir/repo/bin/console" "$dir/app/bin/console" "$dir/app/src/Kernel.php"
+      if [ "$type" = kunstmaan ]; then printf '{"require":{"kunstmaan/admin-bundle":"^7.0"}}' > "$dir/app/composer.json"; fi ;;
     laravel) recipe=laravel; touch "$dir/repo/artisan" "$dir/app/artisan" ;;
   esac
   git -C "$dir/repo" add -A
@@ -114,198 +114,116 @@ $host_definition->set('keep_releases', 10)->set('shell', 'bash -s')
 task('lameco:verify_deploy_branch', function () {});
 task('lameco:build_assets', function () {});
 task('lameco:upload_assets', function () {});
-after('deploy:failed', 'deploy:unlock');
-// A project's own cron job, added in a crontab:sync hook.
-task('e2e:cron_hook', function () { run('touch $dir/project-cron-hook'); });
-before('crontab:sync', 'e2e:cron_hook');
-// A cron hook for another host, which neither a deploy nor a rollback on production may run.
-task('e2e:staging_cron_hook', function () { run('touch $dir/staging-cron-hook'); })->select('stage=staging');
-before('crontab:sync', 'e2e:staging_cron_hook');
-// As a Symfony project whose own task uses {{bin/console}} before the migrations, and after the switch.
-task('e2e:console_about', function () { run('{{bin/console}} about'); });
-task('e2e:console_after_switch', function () { run('{{bin/console}} debug:container --env-vars'); });
-if (has('bin/console')) {
-    before('database:migrate', 'e2e:console_about');
-    after('deploy:symlink', 'e2e:console_after_switch');
+// Some projects release the deploy lock in their own deploy:failed hook; the recipes do not.
+if (file_exists('$dir/project-unlock')) {
+    after('deploy:failed', 'deploy:unlock');
 }
-// Holds a deploy between its last hold check and the switch, for the overlap test.
-task('e2e:pause_before_switch', function () {
-    if (file_exists('$dir/pause-before-switch')) {
-        touch('$dir/paused');
-        for (\$i = 0; \$i < 600 && ! file_exists('$dir/resume'); \$i++) {
-            usleep(100000);
-        }
-    }
-});
-after('lameco:hold:recheck', 'e2e:pause_before_switch');
 PHP
   cd "$dir/app" || exit 1
 }
 
 migrate_mode() { printf '%s' "$1" > "$dir/migrate-mode"; }
 
-add_migration() { # path in the repository
-  mkdir -p "$dir/repo/$(dirname "$1")"
-  printf '<?php\n' > "$dir/repo/$1"
-  git -C "$dir/repo" add -A
-  git -C "$dir/repo" -c user.name=e2e -c user.email=e2e@example.com commit -q -m "migration $1"
-}
-
-next_release() { echo $(( $(cat "$host/.dep/latest_release") + 1 )); }
-
-leaves_nothing() { # description: no lock or mutex left in .dep or shared/.dep
-  local left
-  left="$(cd "$host" && find .dep shared/.dep -maxdepth 1 \( -name '*.lock' -o -name '*.takeover' -o -name 'migration-output' \) 2>/dev/null)"
-  assert "$1 leaves no lock behind${left:+ ($left)}" -z "$left"
-}
-
-common_cases() { # craftcms|symfony|laravel, deploy_path style, migration file, aftercare command the rollback must run
-  local type="$1" style="$2" migration="$3" aftercare="$4"
+common_cases() { # craftcms|symfony|kunstmaan|laravel, deploy_path style, aftercare command the rollback must run
+  local type="$1" style="$2" aftercare="$3"
   setup "$type" "$style"
   echo "--- $type ($style deploy_path)"
   check "$type: release 1 deploys" pass "successfully deployed" "$dep" deploy production
-  assert "$type: release 1, with no live release to compare with, is journaled as unknown" "$(last_field migrations)" = unknown
   check "$type: release 2 deploys" pass "successfully deployed" "$dep" deploy production
-  assert "$type: release 2 is journaled without migrations" "$(last_field migrations)" = no
+  assert "$type: release 2 is journaled" "$(last_field release)" = 2
+  assert "$type: release 2 is journaled as a success" "$(last_field status)" = success
   assert "$type: release 2 is journaled as published" "$(last_field published)" = true
-  assert "$type: release 2 has its revision" -n "$(last_field sha)"
-  leaves_nothing "$type: a deploy"
-  assert "$type: no cron hook of another host ran" ! -f "$dir/staging-cron-hook"
 
-  rm -f "$dir/php.log" "$dir/services.log" "$dir/project-cron-hook"
-  check "$type: rollback without migrations succeeds" pass "Rolled back to release 1" "$dep" lameco:rollback production
+  rm -f "$dir/php.log" "$dir/services.log"
+  check "$type: rollback warns that it only restores code" pass "only restores code" "$dep" lameco:rollback production
+  assert "$type: the rollback reports the release it went to" -n "$(grep -F 'Rolled back to release 1' "$tmp/last-output.log")"
   assert "$type: current points at release 1" "$(current)" = 1
   assert "$type: release 2 is marked bad" -f "$host/releases/2/BAD_RELEASE"
   assert "$type: aftercare ran $aftercare" -n "$(grep -F -- "$aftercare" "$dir/php.log" 2>/dev/null)"
   assert "$type: php-fpm was restarted" -n "$(grep -F 'sudo systemctl restart' "$dir/services.log" 2>/dev/null)"
   assert "$type: supervisor was restarted" -n "$(grep -F 'supervisorctl' "$dir/services.log" 2>/dev/null)"
-  assert "$type: crontab:sync ran the project's own hook" -f "$dir/project-cron-hook"
-  assert "$type: crontab:sync skipped the hook selected for another host" ! -f "$dir/staging-cron-hook"
-  assert "$type: the rollback is journaled" "$(last_field event)" = rollback
-  leaves_nothing "$type: the rollback"
-
-  add_migration "$migration"
-  check "$type: release 3 deploys with a new migration file" pass "successfully deployed" "$dep" deploy production
-  assert "$type: release 3 is journaled with migrations" "$(last_field migrations)" = yes
-  check "$type: rollback after migrations is refused" stop "release 3 applied database migrations" "$dep" lameco:rollback production
-  assert "$type: current still points at release 3" "$(current)" = 3
-  leaves_nothing "$type: the refused rollback"
+  assert "$type: the rollback leaves no deploy lock" ! -f "$host/.dep/deploy.lock"
 }
 
 base_path="$PATH"
 
-common_cases symfony home "migrations/Version20261209120000.php" "bin/console cache:clear"
-assert "symfony: the project's bin/console task ran before the migrations" -n "$(grep -F 'bin/console about' "$dir/php.log" 2>/dev/null)"
-assert "symfony: bin/console after the switch ran unchanged" -n "$(grep -F 'bin/console debug:container --env-vars' "$dir/php.log" 2>/dev/null)"
-check "symfony: release 4 deploys" pass "successfully deployed" "$dep" deploy production
-assert "symfony: release 4, with the migrations of release 3, is journaled without migrations" "$(last_field migrations)" = no
-common_cases laravel home "vendor/spatie/laravel-permission/database/migrations/2026_12_09_000000_create_permission_tables.php" "artisan view:clear"
+common_cases symfony home "bin/console cache:clear"
+common_cases kunstmaan home "bin/console cache:clear"
+common_cases laravel home "artisan view:clear"
 assert "laravel: aftercare cleared the application cache" -n "$(grep -F 'artisan cache:clear' "$dir/php.log")"
 assert "laravel: aftercare left the release's own config cache alone" -z "$(grep -F 'optimize:clear' "$dir/php.log")"
-common_cases craftcms absolute "vendor/verbb/formie/src/migrations/m261209_000000_x.php" "craft clear-caches/compiled-templates"
+common_cases craftcms absolute "craft clear-caches/compiled-templates"
 assert "craftcms: aftercare cleared the data caches" -n "$(grep -F 'clear-caches/data' "$dir/php.log")"
 
-# --- Craft: unknown results and the refusal rules (current is release 3).
-check "release 4 deploys" pass "successfully deployed" "$dep" deploy production
+# --- Craft (current is release 1, release 2 is BAD_RELEASE).
+check "release 3 deploys" pass "successfully deployed" "$dep" deploy production
 migrate_mode fail
-check "release 5 fails in its migration step, before the migration files are compared" stop "deploy:failed" "$dep" deploy production
-assert "release 5 is journaled as failed" "$(last_field status)" = failed
-assert "release 5 is journaled as unknown" "$(last_field migrations)" = unknown
-assert "release 5 is journaled as not published" "$(last_field published)" = false
-leaves_nothing "a failed deploy"
+check "release 4 fails in its migration step" stop "deploy:failed" "$dep" deploy production
+assert "release 4 is journaled as failed" "$(last_field status)" = failed
+assert "release 4 is journaled as not published" "$(last_field published)" = false
+assert "the live release is still 3" "$(current)" = 3
 migrate_mode none
-check "release 6 deploys" pass "successfully deployed" "$dep" deploy production
-check "release 7 deploys" pass "successfully deployed" "$dep" deploy production
-mv "$host/.dep/journal" "$host/.dep/journal.bak"
-check "rollback without journal entries is refused" stop "no earlier release that was live" "$dep" lameco:rollback production
-mv "$host/.dep/journal.bak" "$host/.dep/journal"
-check "rollback across the failed attempt is refused" stop "deploy of release 5" "$dep" lameco:rollback production -o rollback_to=4
-check "rollback onto the release that never went live is refused" stop "release 5 was never live" "$dep" lameco:rollback production -o rollback_to=5
-touch "$host/releases/6/BAD_RELEASE"
-check "rollback onto a release marked BAD_RELEASE is refused" stop "marked BAD_RELEASE" "$dep" lameco:rollback production -o rollback_to=6
-rm -f "$host/releases/6/BAD_RELEASE"
+# The Craft recipe keeps the deploy lock of a failed deploy; this project has no deploy:unlock hook of its own.
+rm -f "$host/.dep/deploy.lock"
+
+# Journal I/O never fails a deploy.
+mv "$host/.dep/journal" "$host/.dep/journal.bak" && mkdir "$host/.dep/journal"
+check "a deploy whose journal cannot be written still succeeds" pass "successfully deployed" "$dep" deploy production
+assert "it warns that the deploy was not recorded" -n "$(grep -F 'Journal: this deploy was not recorded' "$tmp/last-output.log")"
+rmdir "$host/.dep/journal" && mv "$host/.dep/journal.bak" "$host/.dep/journal"
+
 echo other-run > "$host/.dep/deploy.lock"
 check "rollback while another run holds the lock is refused" stop "locked" "$dep" lameco:rollback production
 assert "the other run's lock stays" "$(cat "$host/.dep/deploy.lock" 2>/dev/null)" = other-run
 rm -f "$host/.dep/deploy.lock"
 
-# A deploy holds the publication mutex while it publishes; the rollback waits for it.
-mkdir -p "$host/shared/.dep" && echo other-run > "$host/shared/.dep/production-hold.lock"
-"$dep" lameco:rollback production > "$tmp/mutex-rollback.log" 2>&1 &
-rollback_pid=$!
-sleep 4
-assert "the rollback waits while another run holds the publication mutex" "$(current)" = 7
-rm -f "$host/shared/.dep/production-hold.lock"
-wait "$rollback_pid"
-assert "the rollback goes on once the publication mutex is free" "$?" -eq 0
-assert "the rollback after the wait switched to release 6" "$(current)" = 6
-leaves_nothing "the rollback after the wait"
-
 # An aftercare step that fails: the others still run, and the rollback reports it.
-check "release 8 deploys" pass "successfully deployed" "$dep" deploy production
+check "release 6 deploys" pass "successfully deployed" "$dep" deploy production
 rm -f "$dir/php.log"
 touch "$dir/fail-sudo"
 check "a rollback with a failing restart reports it" stop "lameco:restart_php" "$dep" lameco:rollback production
 rm -f "$dir/fail-sudo"
-assert "the rollback with a failing restart skipped the BAD_RELEASE release 7 and switched to 6" "$(current)" = 6
+assert "the rollback with a failing restart switched to release 5" "$(current)" = 5
 assert "the caches were cleared after the failing restart" -n "$(grep -F 'clear-caches/data' "$dir/php.log" 2>/dev/null)"
-leaves_nothing "the rollback with a failing step"
+assert "the rollback with a failing step leaves no deploy lock" ! -f "$host/.dep/deploy.lock"
 
-# --- Craft: security deploys.
-security="$(next_release)"
-check "release $security is a security deploy" pass "successfully deployed" "$dep" deploy production -o lane=security
-assert "release $security is journaled as security" "$(last_field security)" = true
-check "the release after the security deploy deploys" pass "successfully deployed" "$dep" deploy production
-check "rollback onto the security release itself succeeds" pass "Rolled back to release $security" "$dep" lameco:rollback production
-check "rollback past the security release is refused" stop "release $security is a security deploy" "$dep" lameco:rollback production -o rollback_to=6
-check "a release marks a security fix" pass "successfully deployed" "$dep" deploy production -o security_boundary=1
-assert "security_boundary=1 is journaled as security" "$(last_field security)" = true
+# A restart the project disabled stays disabled in a rollback.
+check "release 7 deploys" pass "successfully deployed" "$dep" deploy production
+printf "<?php\nnamespace Deployer;\nrequire __DIR__ . '/deploy.php';\ntask('lameco:restart_supervisor')->disable();\n" > disabled.php
+rm -f "$dir/services.log"
+check "a rollback with supervisor disabled succeeds" pass "Rolled back to release 5" "$dep" -f disabled.php lameco:rollback production
+assert "the disabled supervisor restart did not run" -z "$(grep -F 'supervisorctl' "$dir/services.log" 2>/dev/null)"
+assert "php-fpm was still restarted" -n "$(grep -F 'sudo systemctl restart' "$dir/services.log" 2>/dev/null)"
 
 # --- Craft: the production hold.
 check "the hold is set" pass "Production hold set" "$dep" lameco:hold:set production -o hold_reason="the release broke {{deploy_path}}"
 check "a normal deploy is refused under hold" stop "Production hold is set: the release broke" "$dep" deploy production
 assert "the refused deploy leaves no lock" ! -f "$host/.dep/deploy.lock"
 check "a security deploy passes the hold" pass "successfully deployed" "$dep" deploy production -o lane=security
+assert "the security deploy is journaled with its lane" "$(last_field lane)" = security
 check "a revert deploy passes the hold" pass "successfully deployed" "$dep" deploy production -o lane=revert
 check "an approved override passes the hold" pass "successfully deployed" "$dep" deploy production -o override_hold=1
 assert "the hold stays" -f "$host/shared/.dep/production-hold"
 check "the hold is cleared" pass "Production hold cleared" "$dep" lameco:hold:clear production
+assert "the hold file is gone" ! -e "$host/shared/.dep/production-hold"
 
 live="$(current)"
 touch "$dir/hold-during-deploy"
 check "a hold set during the deploy stops publication" stop "The release was not published" "$dep" deploy production
 rm -f "$dir/hold-during-deploy"
 assert "the live release is unchanged" "$(current)" = "$live"
-assert "the stopped deploy leaves no lock" ! -f "$host/.dep/deploy.lock"
-assert "the stopped deploy leaves no publication mutex" ! -e "$host/shared/.dep/production-hold.lock"
+assert "the stopped deploy leaves no lock, without a deploy:unlock hook of the project" ! -f "$host/.dep/deploy.lock"
 assert "the stopped deploy is journaled as failed" "$(last_field status)" = failed
 assert "the stopped deploy is journaled as not published" "$(last_field published)" = false
-assert "the stopped deploy compared its migration files before the hold check" "$(last_field migrations)" = no
 check "that hold is cleared" pass "Production hold cleared" "$dep" lameco:hold:clear production
-check "the release after the stopped one deploys" pass "successfully deployed" "$dep" deploy production
-check "rollback skips the release that never went live" pass "Rolled back to release $live" "$dep" lameco:rollback production
-assert "current points at the last release that was live" "$(current)" = "$live"
 
-# Two processes: a hold set while a deploy is between its last hold check and the switch.
-touch "$dir/pause-before-switch"
-"$dep" deploy production > "$tmp/overlap-deploy.log" 2>&1 &
-deploy_pid=$!
-for _ in $(seq 1 600); do [ -f "$dir/paused" ] && break; sleep 0.1; done
-assert "the deploy pauses between its hold check and the switch" -f "$dir/paused"
-"$dep" lameco:hold:set production -o hold_reason="set during the switch" > "$tmp/overlap-hold.log" 2>&1 &
-hold_pid=$!
-sleep 4
-assert "hold:set waits while the deploy holds the publication mutex" ! -f "$host/shared/.dep/production-hold"
-touch "$dir/resume"
-wait "$deploy_pid"
-deploy_status=$?
-wait "$hold_pid"
-hold_status=$?
-rm -f "$dir/pause-before-switch" "$dir/paused" "$dir/resume"
-assert "the paused deploy publishes" "$deploy_status" -eq 0
-assert "hold:set succeeds after the switch" "$hold_status" -eq 0
-check "the next normal deploy is refused" stop "set during the switch" "$dep" deploy production
-check "the overlap hold is cleared" pass "Production hold cleared" "$dep" lameco:hold:clear production
+# The same with a project that releases the lock in its own deploy:failed hook: removed once, by that hook.
+touch "$dir/project-unlock" "$dir/hold-during-deploy"
+check "a hold set during the deploy stops publication with the project's unlock hook" stop "The release was not published" "$dep" deploy production
+rm -f "$dir/project-unlock" "$dir/hold-during-deploy"
+assert "that stopped deploy leaves no lock" ! -f "$host/.dep/deploy.lock"
+check "that hold is cleared too" pass "Production hold cleared" "$dep" lameco:hold:clear production
+check "the next deploy publishes" pass "successfully deployed" "$dep" deploy production
 
 if [ "$failed" -eq 0 ]; then
   rm -rf "$tmp"

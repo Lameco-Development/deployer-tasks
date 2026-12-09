@@ -541,217 +541,6 @@ function holdBlocksDeploy(bool $holdExists, string $lane, bool $overrideHold): b
 }
 
 /**
- * Whether a deploy is a security boundary that `lameco:rollback` never goes back past.
- *
- * Security deploys (`-o lane=security`) always are. A normal release that carries a security fix must still be
- * stopped by the hold, so the workflow marks it with `-o security_boundary=1` instead of changing its lane.
- */
-function isSecurityBoundary(string $lane, string $securityBoundaryOption): bool
-{
-    return $lane === 'security' || in_array(strtolower($securityBoundaryOption), ['1', 'true', 'yes'], true);
-}
-
-/**
- * The recipes' own migration steps per project type (and `craft:up`, which runs migrate/all and
- * project-config/apply). They read their migrations from migrationDirectories(), so a deploy that runs one of them,
- * also as a project's redefinition, is judged by the migration files it ships.
- *
- * @return list<string>
- */
-function migrationTasks(string $projectType): array
-{
-    return match ($projectType) {
-        'craftcms' => ['craft:migrate/all', 'craft:migrate/up', 'craft:up'],
-        'symfony', 'kunstmaan' => ['database:migrate'],
-        'laravel' => ['artisan:migrate'],
-        default => [],
-    };
-}
-
-/**
- * Project tasks whose name contains "migrat" but that are known to touch no database, so they leave a deploy's
- * migration result alone. `formie_uploads:migrate` moves Formie uploads on disk.
- */
-const NON_DATABASE_MIGRATION_TASKS = ['formie_uploads:migrate'];
-
-/**
- * The tasks among $taskNames that look like a migration step (their name contains "migrat") but are not one of
- * the recipe's own steps, not lameco's detection and not a known non-database task. They may read migrations from
- * a directory migrationDirectories() does not list, so each makes the deploy's migration result `unknown`, and a
- * rollback across it is refused.
- *
- * @param list<string> $taskNames
- * @return list<string>
- */
-function unknownMigrationTasks(array $taskNames, string $projectType): array
-{
-    return array_values(array_filter(
-        $taskNames,
-        fn (string $name): bool => stripos($name, 'migrat') !== false
-            && ! str_starts_with($name, 'lameco:migrations:')
-            && ! in_array($name, migrationTasks($projectType), true)
-            && ! in_array($name, NON_DATABASE_MIGRATION_TASKS, true),
-    ));
-}
-
-/**
- * Where each project type keeps its migration files, relative to the release, as shell globs; only the `*.php`
- * files directly inside count. Craft: content migrations, and those of Craft and its plugins (`src/migrations`,
- * also in a monorepo package such as Freeform's). Symfony and Kunstmaan: Doctrine Migrations in the project
- * (`migrations`, older `src/Migrations`, Symfony 3 `app/DoctrineMigrations`) and in bundles. Laravel: the project's
- * and packages' `database/migrations`, and packages that keep them at their root.
- *
- * @return list<string>|null
- */
-function migrationDirectories(string $projectType): ?array
-{
-    return match ($projectType) {
-        'craftcms' => ['migrations', 'vendor/*/*/migrations', 'vendor/*/*/src/migrations', 'vendor/*/*/packages/*/src/migrations'],
-        'symfony', 'kunstmaan' => ['migrations', 'src/Migrations', 'app/DoctrineMigrations', 'vendor/*/*/migrations', 'vendor/*/*/src/Migrations'],
-        'laravel' => ['database/migrations', 'vendor/*/*/database/migrations', 'vendor/*/*/migrations'],
-        default => null,
-    };
-}
-
-/**
- * A shell command that prints whether the new release brings migrations the live one did not have: `yes` when the
- * release at $releasePath contains a migration file (by relative path) that the release at $currentPath does not,
- * `no` when it contains none, `unknown` when the comparison cannot be made (no live release yet, the live release
- * is the new one, a migration directory cannot be read, or the project type is not known). It reads file names
- * only: no database, no project output, and it writes nothing. Both paths are shell words, so `~` expands.
- *
- * A new migration file counts even when it turns out to be a no-op (fail-closed); a removed one does not, as it
- * cannot run.
- */
-function migrationDetectionCommand(string $projectType, string $currentPath, string $releasePath): string
-{
-    $directories = migrationDirectories($projectType);
-    if ($directories === null) {
-        return 'echo unknown';
-    }
-
-    // lameco_new DIR OTHER prints the migration files in DIR that OTHER lacks, and fails on a directory it cannot
-    // read. A subshell function, so its cd stays inside.
-    return 'lameco_new() ( cd "$1" || exit 1; '
-        . 'for d in ' . implode(' ', $directories) . '; do '
-        . '[ -d "$d" ] || continue; { [ -r "$d" ] && [ -x "$d" ]; } || exit 1; '
-        . 'for f in "$d"/*.php; do [ -f "$f" ] || continue; [ -e "$2/$f" ] || echo "$f"; done; '
-        . 'done ); '
-        . 'if ! p=$(cd ' . $currentPath . ' 2>/dev/null && pwd -P) || ! n=$(cd ' . $releasePath . ' 2>/dev/null && pwd -P) || [ "$p" = "$n" ]; then echo unknown; '
-        . 'elif ! lameco_new "$p" "$n" > /dev/null || ! r=$(lameco_new "$n" "$p"); then echo unknown; '
-        . 'elif [ -n "$r" ]; then echo yes; else echo no; fi';
-}
-
-/**
- * The migrations verdict of a deploy that ran several migration steps: `yes` beats `unknown` beats `no`.
- */
-function combineMigrations(string $a, string $b): string
-{
-    foreach (['yes', 'unknown'] as $verdict) {
-        if ($a === $verdict || $b === $verdict) {
-            return $verdict;
-        }
-    }
-
-    return $a === 'no' && $b === 'no' ? 'no' : 'unknown';
-}
-
-/**
- * Whether $release was live on this host according to the journal: a deploy of it got past deploy:symlink
- * (`published`, or `status` success), or a rollback went to it. A release that never got published (a deploy that
- * stopped before its switch) never ran against this database, so it is never a rollback target.
- *
- * @param list<array<string, mixed>> $journal
- */
-function wasLive(array $journal, string $release): bool
-{
-    foreach ($journal as $line) {
-        $event = $line['event'] ?? null;
-        if ($event === 'deploy' && (string) ($line['release'] ?? '') === $release
-            && (($line['published'] ?? false) === true || ($line['status'] ?? null) === 'success')) {
-            return true;
-        }
-        if ($event === 'rollback' && (string) ($line['to'] ?? '') === $release) {
-            return true;
-        }
-    }
-
-    return false;
-}
-
-/**
- * The releases `lameco:rollback` may pick when no target is given, newest first: those before $current in
- * Deployer's .dep/releases_log that were live (wasLive()). Replaces Deployer's own rollback_candidate, which takes
- * the newest older release directory, also one whose deploy stopped before the switch.
- *
- * @param list<array<string, mixed>> $journal
- * @param list<string>               $releasesLogged
- * @return list<string>
- */
-function rollbackCandidates(array $journal, array $releasesLogged, string $current): array
-{
-    $currentAt = array_search($current, $releasesLogged, true);
-    if ($currentAt === false) {
-        return [];
-    }
-
-    return array_values(array_filter(
-        array_reverse(array_slice($releasesLogged, 0, $currentAt)),
-        fn (string $release): bool => wasLive($journal, $release),
-    ));
-}
-
-/**
- * Why `lameco:rollback` must not switch from $current to $target, or null when it may.
- *
- * The target must have been live before (wasLive()). A rollback puts old code on the database as it is now, so
- * every deploy after the target (the one being rolled back, and any later attempt that stopped before its switch)
- * must be journaled without migrations; a missing
- * entry or an undetermined result counts as migrations. A security deploy after the target would be undone by
- * the switch, so it refuses as well.
- *
- * @param list<array<string, mixed>> $journal        Journal lines, oldest first.
- * @param list<string>               $releasesLogged Release names in the order of Deployer's .dep/releases_log.
- */
-function rollbackRefusal(array $journal, array $releasesLogged, string $current, string $target): ?string
-{
-    $targetAt = array_search($target, $releasesLogged, true);
-    $currentAt = array_search($current, $releasesLogged, true);
-    if ($targetAt === false || $currentAt === false || $targetAt >= $currentAt) {
-        return 'release ' . $target . ' is not a release older than the current release ' . $current . ' in .dep/releases_log.';
-    }
-    if (! wasLive($journal, $target)) {
-        return 'release ' . $target . ' was never live according to the journal (its deploy stopped before the switch, or was not journaled).';
-    }
-
-    $deploys = [];
-    foreach ($journal as $line) {
-        if (($line['event'] ?? null) === 'deploy' && isset($line['release'])) {
-            $deploys[(string) $line['release']] = $line;
-        }
-    }
-
-    foreach (array_slice($releasesLogged, $targetAt + 1) as $release) {
-        $deploy = $deploys[$release] ?? null;
-        if ($deploy === null) {
-            return 'the deploy of release ' . $release . ' is not in the journal, so it is unknown whether it applied database migrations.';
-        }
-        if (($deploy['security'] ?? false) === true) {
-            return 'release ' . $release . ' is a security deploy; the target ' . $target . ' is older.';
-        }
-        $migrations = $deploy['migrations'] ?? 'unknown';
-        if ($migrations === 'yes') {
-            return 'the deploy of release ' . $release . ' applied database migrations.';
-        }
-        if ($migrations !== 'no') {
-            return 'it is unknown whether the deploy of release ' . $release . ' applied database migrations.';
-        }
-    }
-
-    return null;
-}
-
-/**
  * A `-o name=value` option as a string; empty when it was not passed.
  */
 function optionString(string $name): string
@@ -760,54 +549,34 @@ function optionString(string $name): string
 }
 
 /**
- * Names of all tasks `dep deploy` runs on this project, hooks included, in order.
+ * Append one line to {{deploy_path}}/.dep/journal.
  *
- * @return list<string>
- */
-function deployTaskNames(): array
-{
-    return array_map(
-        fn (\Deployer\Task\Task $task): string => $task->getName(),
-        Deployer::get()->scriptManager->getTasks('deploy'),
-    );
-}
-
-/**
- * Append one line to {{deploy_path}}/.dep/journal, under the journal mutex: a deploy writes its line after
- * deploy:unlock, when the next deploy or a rollback may be writing too.
- *
- * The line travels base64-encoded, so neither run() (`{{...}}`) nor the shell (quotes) interprets it.
+ * The line travels base64-encoded, so neither run() (`{{...}}`) nor the shell (quotes) interprets it. A deploy
+ * writes its line after deploy:unlock, when the next deploy may be writing too; the line is far below the page size
+ * and base64 writes it with one write() to a file opened for appending, so two lines do not interleave.
  */
 function appendJournal(array $line): void
 {
     $json = json_encode($line, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR) . "\n";
-    run('mkdir -p {{deploy_path}}/.dep && { ' . mutexCommand(
-        '{{deploy_path}}/.dep/journal.lock',
-        'printf %s ' . escapeshellarg(base64_encode($json)) . ' | base64 -d >> {{deploy_path}}/.dep/journal',
-    ) . '; }');
+    run('mkdir -p {{deploy_path}}/.dep && printf %s ' . escapeshellarg(base64_encode($json)) . ' | base64 -d >> {{deploy_path}}/.dep/journal');
 }
 
 /**
- * The last 300 journal lines of the current host, oldest first; lines that are no JSON object are skipped.
+ * The last journal line of the current host, or null when there is none; a line that is no JSON object counts as
+ * none.
  *
- * @return list<array<string, mixed>>
+ * @return array<string, mixed>|null
  */
-function readJournal(): array
+function lastJournalLine(): ?array
 {
-    $lines = [];
-    foreach (preg_split('/\r?\n/', run('if [ -f {{deploy_path}}/.dep/journal ]; then tail -n 300 {{deploy_path}}/.dep/journal; fi')) as $line) {
-        $decoded = json_decode($line, true);
-        if (is_array($decoded)) {
-            $lines[] = $decoded;
-        }
-    }
+    $line = json_decode(run('if [ -f {{deploy_path}}/.dep/journal ]; then tail -n 1 {{deploy_path}}/.dep/journal; fi'), true);
 
-    return $lines;
+    return is_array($line) ? $line : null;
 }
 
 /**
- * A warning with free text in it (a hold reason, a refusal): Deployer's warning() runs parse() on its message,
- * which throws on `{{...}}` and would expand configuration into it.
+ * A warning with free text in it (a hold reason): Deployer's warning() runs parse() on its message, which throws on
+ * `{{...}}` and would expand configuration into it.
  */
 function rawWarning(string $message): void
 {
@@ -844,7 +613,8 @@ function holdPath(): string
 }
 
 /**
- * The refusal message when the production hold stops this deploy, or null when it may go on.
+ * The refusal message when the production hold stops this deploy, or null when it may go on. Without a hold file it
+ * only runs one `test`, so a deploy without a hold cannot fail here on anything but the connection itself.
  */
 function holdRefusal(): ?string
 {
@@ -852,7 +622,7 @@ function holdRefusal(): ?string
         return null;
     }
 
-    $hold = json_decode(run('cat ' . holdPath()), true);
+    $hold = json_decode(run('cat ' . holdPath() . ' 2>/dev/null || true'), true);
     $reason = is_array($hold) ? (string) ($hold['reason'] ?? '') : '';
     $lane = optionString('lane');
     $override = in_array(optionString('override_hold'), ['1', 'true'], true);
@@ -867,89 +637,14 @@ function holdRefusal(): ?string
 }
 
 /**
- * A shell command that runs $command while holding the mutex $lockFile (a shell word), and releases it when the
- * command ends, if it still owns it. Gives up with exit code 75 after 30 seconds; a mutex older than five minutes is
- * left over from a killed run and is taken over.
- */
-function mutexCommand(string $lockFile, string $command): string
-{
-    return acquireMutexCommand($lockFile, bin2hex(random_bytes(8)))
-        . 'trap \'' . releaseMutexCommand() . '\' EXIT; ' . $command;
-}
-
-/**
- * The first half of mutexCommand(): takes the mutex and leaves it taken, with `$l` set to its path and `$t` to
- * $token, which is the mutex file's content.
- *
- * The mutex is a file the shell creates with noclobber, an exclusive open the kernel decides, so exactly one run
- * creates it. Not `mkdir`: uutils coreutils' mkdir (Ubuntu 26.04) checks for the path before creating it, and two
- * runs can both succeed.
- *
- * Taking over a stale mutex happens under a second mutex (`$l.takeover`), which re-checks the age before removing
- * it: two runs that both saw the same stale mutex would otherwise both remove it, the second one removing the
- * fresh mutex of the first. After the removal every run competes on the create again, so exactly one gets it. A
- * takeover guard older than five minutes is left by a run killed during its takeover and is removed.
- */
-function acquireMutexCommand(string $lockFile, string $token): string
-{
-    $stale = '[ -n "$(find "$1" -maxdepth 0 -mmin +5 2>/dev/null)" ]';
-
-    return 'l=' . $lockFile . '; t=' . escapeshellarg($token) . '; i=0; '
-        . 'lameco_stale() { ' . $stale . '; }; '
-        . 'lameco_take() { (set -C; echo "$t" > "$1") 2>/dev/null; }; '
-        . 'while ! lameco_take "$l"; do '
-        . 'if lameco_stale "$l"; then '
-        . 'if lameco_take "$l.takeover"; then '
-        . 'if lameco_stale "$l"; then rm -f "$l"; fi; rm -f "$l.takeover"; continue; '
-        . 'elif lameco_stale "$l.takeover"; then rm -f "$l.takeover"; fi; '
-        . 'fi; '
-        . 'i=$((i+1)); if [ "$i" -gt 30 ]; then echo "$l is held by another run." >&2; exit 75; fi; sleep 1; '
-        . 'done; ';
-}
-
-/**
- * Removes the mutex `$l` if it still holds the token `$t`: after five minutes another run may have taken over a
- * mutex it considered stale. Contains no single quotes, so it fits in a trap.
- */
-function releaseMutexCommand(): string
-{
-    return 'if [ "$(cat "$l" 2>/dev/null)" = "$t" ]; then rm -f "$l"; fi';
-}
-
-/**
- * The publication mutex: lameco:hold:set and lameco:hold:clear take it for their change, and a deploy holds it
- * from its last hold check until deploy:symlink is done, so a hold is either seen by that check or set after the
- * switch.
- */
-function holdLockPath(): string
-{
-    return '{{deploy_path}}/shared/.dep/production-hold.lock';
-}
-
-/**
- * Releases the publication mutex lameco:rollback took with $token, if it still holds it.
- */
-function releaseRollbackMutex(string $token): void
-{
-    run('l=' . holdLockPath() . '; t=' . escapeshellarg($token) . '; ' . releaseMutexCommand());
-}
-
-/**
- * A shell command that runs $command (with `$d` set to shared/.dep) under the publication mutex.
- */
-function holdMutation(string $command): string
-{
-    return 'd={{deploy_path}}/shared/.dep; mkdir -p "$d" && { ' . mutexCommand(holdLockPath(), $command) . '; }';
-}
-
-/**
  * Run a task with its before() and after() hooks on the current host, as `dep <task>` would: invoke() runs the task
- * alone, and it ignores a task's host selection (`->select()`), which Deployer's own planning applies.
+ * alone, and it ignores a task's `->disable()` and host selection (`->select()`), which Deployer's own planning
+ * applies.
  */
 function invokeWithHooks(string $taskName): void
 {
     foreach (Deployer::get()->scriptManager->getTasks($taskName) as $task) {
-        if (\Deployer\Selector\Selector::apply($task->getSelector(), currentHost())) {
+        if ($task->isEnabled() && \Deployer\Selector\Selector::apply($task->getSelector(), currentHost())) {
             invoke($task->getName());
         }
     }
