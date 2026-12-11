@@ -571,12 +571,25 @@ task('lameco:build_assets', function (): void {
     }
 
     if (nodeSupportsCorepack($nodeVersion)) {
+        // Node 25 and later no longer ship Corepack; install it with that Node's npm when it is missing.
+        if (! testLocally($runWithNvm('command -v corepack >/dev/null'))) {
+            writeln('Corepack is not bundled with this Node.js version. Installing it...');
+            runLocally($runWithNvm('npm install --global corepack'));
+        }
         writeln('Enabling Corepack...');
         runLocally($runWithNvm('corepack enable'));
     }
 
     $packageManager = resolvePackageManager();
     writeln('Using package manager: ' . $packageManager);
+
+    // Fail with a clear message instead of "command not found" halfway through the install.
+    if (! testLocally($runWithNvm('command -v ' . escapeshellarg($packageManager) . ' >/dev/null'))) {
+        throw new \RuntimeException(
+            $packageManager . ' is not available under Node.js ' . $nodeVersion
+            . ' (Corepack enabled: ' . (nodeSupportsCorepack($nodeVersion) ? 'yes' : 'no') . ').'
+        );
+    }
 
     writeln('Installing dependencies...');
     runLocally($runWithNvm($packageManager . ' install'));
