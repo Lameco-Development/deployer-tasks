@@ -570,11 +570,16 @@ task('lameco:build_assets', function (): void {
         runLocally('bash -lc ' . escapeshellarg($nvmInit . ' && nvm install ' . $nodeVersionArg));
     }
 
-    if (nodeSupportsCorepack($nodeVersion)) {
-        // Node 25 and later no longer ship Corepack; install it with that Node's npm when it is missing.
+    // Resolve aliases such as lts/* or node to the concrete version nvm picked.
+    $resolvedNodeVersion = trim(runLocally($runWithNvm('node --version')));
+    $supportsCorepack = nodeSupportsCorepack($resolvedNodeVersion);
+
+    if ($supportsCorepack) {
+        // Node 25 and later no longer ship Corepack; install the pinned version with that Node's npm when it is missing.
         if (! testLocally($runWithNvm('command -v corepack >/dev/null'))) {
             writeln('Corepack is not bundled with this Node.js version. Installing it...');
-            runLocally($runWithNvm('npm install --global corepack'));
+            $corepack = escapeshellarg('corepack@' . get('lameco_corepack_version'));
+            runLocally($runWithNvm('npm install --global --no-audit --no-fund ' . $corepack));
         }
         writeln('Enabling Corepack...');
         runLocally($runWithNvm('corepack enable'));
@@ -586,8 +591,8 @@ task('lameco:build_assets', function (): void {
     // Fail with a clear message instead of "command not found" halfway through the install.
     if (! testLocally($runWithNvm('command -v ' . escapeshellarg($packageManager) . ' >/dev/null'))) {
         throw new \RuntimeException(
-            $packageManager . ' is not available under Node.js ' . $nodeVersion
-            . ' (Corepack enabled: ' . (nodeSupportsCorepack($nodeVersion) ? 'yes' : 'no') . ').'
+            $packageManager . ' is not available under Node.js ' . $resolvedNodeVersion
+            . ' (Corepack enabled: ' . ($supportsCorepack ? 'yes' : 'no') . ').'
         );
     }
 

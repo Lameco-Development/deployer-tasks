@@ -104,6 +104,9 @@ set('lameco_upload_dirs', function () {
 set('lameco_assets_dirs', ['{{lameco_public_dir}}/dist']);
 set('lameco_assets_files', []);
 set('lameco_assets_build_flags', '');
+// Corepack version installed when the build's Node.js does not bundle it (Node 25 and later).
+// Pinned so every deploy builds with a reviewed version; raise it deliberately.
+set('lameco_corepack_version', '0.37.0');
 
 // Directory under releases/ that lameco:prepare_current points {{current_path}} at before the first deploy after
 // lameco:deactivate. lameco:remove_stub_release removes it once a real release is live.
