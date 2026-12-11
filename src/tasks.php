@@ -1262,11 +1262,16 @@ after('deploy:symlink', 'lameco:remove_stub_release');
 
 before('deploy', 'lameco:verify_deploy_branch');
 
+// Build right after the code is in the new release, before composer install and the migrations: the build runs on
+// the machine that runs `dep`, so a build that fails stops the deploy while the database is untouched. Built just
+// before the switch, a failed build left a migrated database under the previous release's code. The upload only
+// writes into the new release, which is not live yet.
+after('deploy:update_code', 'lameco:build_assets');
+after('lameco:build_assets', 'lameco:upload_assets');
+
 // before() puts a hook in front of the earlier ones, so registering this first makes the hold check the last step
 // before the switch, after database:migrate below and a project's own hooks.
 before('deploy:symlink', 'lameco:hold:recheck');
-before('deploy:symlink', 'lameco:build_assets');
-after('lameco:build_assets', 'lameco:upload_assets');
 
 // Restart right after the switch, before deploy:cleanup removes the previous release. Until the restart, php-fpm
 // workers (realpath cache, opcache) and queue workers still resolve paths into the previous release and write to it

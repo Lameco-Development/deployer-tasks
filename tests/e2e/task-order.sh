@@ -56,6 +56,8 @@ recipe_checks() { # recipe name
   tree="$("$dep" tree deploy 2>&1)"
   before "$1: the hold is checked again after composer install" deploy:vendors lameco:hold:recheck
   before "$1: the hold is checked again right before the switch" lameco:hold:recheck deploy:symlink
+  before "$1: assets are built before composer install" lameco:build_assets deploy:vendors
+  before "$1: the code is in the release before the assets are built" deploy:update_code lameco:build_assets
 }
 cat > deploy.php << PHP
 <?php
@@ -65,6 +67,7 @@ require '$root/src/tasks.php';
 localhost('staging');
 PHP
 recipe_checks Craft
+before "Craft: assets are built before the migrations" lameco:build_assets craft:migrate/all
 
 rm craft
 mkdir -p bin src
