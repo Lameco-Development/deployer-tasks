@@ -203,6 +203,18 @@ Restarts supervisor.
 
 ---
 
+### lameco:clear_manifest_cache
+
+Clears the cached asset manifest of a Craft CMS release after the switch.
+
+- Runs `craft clear-caches/vite-file-cache` (craft-vite) and/or `craft clear-caches/twigpack-manifest-cache` (craft-twigpack), then `craft blitz/cache/clear` when Blitz is installed; the options come from `craft clear-caches`, so only installed and enabled plugins count. Skips projects without either cache and non-Craft projects.
+- Skips with a warning when PHP-FPM is not restarted (`lameco_restart_php` false or no `lameco_php_config`): workers of the previous release could fill the cache again.
+- The commands' output is discarded, as in `lameco:rollback`.
+- Runs after `deploy:symlink`, after `lameco:restart_php` and `lameco:restart_supervisor`. Between the switch and the restart, a PHP-FPM worker of the previous release can cache that release's manifest under the key the new release reads (the manifest path through `current`); pages then reference asset files that no longer exist. Sites with `manifestPath` on `@root` instead of `@webroot` avoid this at the source.
+- A failure is reported as a warning (Blitz is then not cleared); the deploy is not marked failed, because the release is already live.
+
+---
+
 ### crontab:sync
 
 Synchronizes crontab jobs for the project.
@@ -327,6 +339,7 @@ A rollback ignores the hold and leaves it in place.
 - `lameco:build_assets` runs before `deploy:symlink`
 - `lameco:upload_assets` runs after `lameco:build_assets`
 - `lameco:restart_php` and `lameco:restart_supervisor` run after `deploy:symlink`, before `deploy:cleanup`
+- `lameco:clear_manifest_cache` runs after `deploy:symlink`, after the restarts
 - `crontab:sync` and `lameco:update_htpasswd` run after `deploy:success`
 - `lameco:hold:check` runs after `deploy:lock`, `lameco:hold:recheck` last before `deploy:symlink`, and `lameco:hold:unlock_refused` after `deploy:failed`
 - `lameco:mark_unpublished_bad` runs first after `deploy:failed`

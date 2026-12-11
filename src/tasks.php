@@ -682,6 +682,54 @@ task('lameco:restart_supervisor', function (): void {
     }
 });
 
+// Clear the cached Vite/Twigpack manifest (and Blitz) of a Craft release, after the PHP restart.
+desc('Clear the cached asset manifest and Blitz after the switch (Craft CMS)');
+task('lameco:clear_manifest_cache', function (): void {
+    if (get('lameco_project_type') !== 'craftcms') {
+        return;
+    }
+
+    // craft-vite and craft-twigpack cache the manifest in Craft's data cache, keyed by its path. With the manifest
+    // on @webroot that path runs through `current`, so every release uses the same key. A PHP-FPM worker still on the
+    // previous release (realpath cache) that handles a request between deploy:symlink and lameco:restart_php can
+    // store the previous release's manifest under that key, with the new file's mtime as its dependency; pages then
+    // point at asset files that no longer exist, for up to the cache duration. Clearing it after the restart, when
+    // no worker of the previous release is left, drops such an entry. Blitz pages rendered with it go too; Blitz
+    // stores its pages in the release (web/cache/blitz), so the new release has only those few. A site with
+    // manifestPath on @root is not affected, and this costs it one manifest read.
+
+    // Without a PHP restart, workers of the previous release live on and can store its manifest again right after a
+    // clear: this task would only look like protection.
+    if (! get('lameco_restart_php') || ! get('lameco_php_config')) {
+        rawWarning('lameco:clear_manifest_cache: skipped, PHP-FPM is not restarted on this host. Read the manifest from the release instead (craft-vite: manifestPath on @root).');
+        return;
+    }
+
+    // The release is live already: every failure is reported, never turned into a failed deploy. The commands send
+    // their output nowhere, as in lameco:rollback: -v and --log would show it; a failure still counts by exit code.
+    $quiet = ' >/dev/null 2>&1';
+    try {
+        // Ask Craft which caches it has: a plugin that is in vendor/ but not installed or enabled has no option.
+        $options = run('{{bin/php}} {{current_path}}/craft clear-caches --interactive=0 2>/dev/null || true');
+        $has = static fn (string $option): bool => preg_match('/^- ' . preg_quote($option, '/') . '\s/m', $options) === 1;
+
+        $manifestCaches = array_values(array_filter(['vite-file-cache', 'twigpack-manifest-cache'], $has));
+        if ($manifestCaches === []) {
+            return;
+        }
+        foreach ($manifestCaches as $option) {
+            run('{{bin/php}} {{current_path}}/craft clear-caches/' . $option . ' --interactive=0' . $quiet);
+        }
+
+        // Only after the manifest is clean: pages rendered from now on reference the new release's files.
+        if ($has('blitz')) {
+            run('{{bin/php}} {{current_path}}/craft blitz/cache/clear --interactive=0' . $quiet);
+        }
+    } catch (\Throwable $exception) {
+        rawWarning('lameco:clear_manifest_cache failed (' . failureSummary($exception) . '); Blitz was not cleared if the manifest clear failed. Check that the pages load their CSS and JS.');
+    }
+});
+
 // Update .htpasswd for staging environments.
 desc('Update .htpasswd for staging environments');
 task('lameco:update_htpasswd', function (): void {
@@ -1261,6 +1309,8 @@ after('lameco:build_assets', 'lameco:upload_assets');
 // empty". A failed cleanup also skipped the restart, leaving the new release behind stale caches.
 after('deploy:symlink', 'lameco:restart_php');
 after('deploy:symlink', 'lameco:restart_supervisor');
+// After the restarts: until then a worker of the previous release could cache its manifest again.
+after('deploy:symlink', 'lameco:clear_manifest_cache');
 
 before('crontab:sync', 'lameco:ensure_cron_lock_dir');
 after('deploy:success', 'crontab:sync');
