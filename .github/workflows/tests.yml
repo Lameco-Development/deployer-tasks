@@ -51,5 +51,8 @@ jobs:
       - name: Task order end-to-end
         run: bash tests/e2e/task-order.sh
 
+      - name: clear_manifest_cache end-to-end
+        run: bash tests/e2e/clear-manifest-cache.sh
+
       - name: Journal, rollback and hold end-to-end
         run: bash tests/e2e/rollback.sh

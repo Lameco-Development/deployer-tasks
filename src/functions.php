@@ -574,6 +574,12 @@ function rawOption(string $name): string
 const SIDE_IO_TIMEOUT = 15;
 
 /**
+ * Seconds one Craft command of lameco:clear_manifest_cache may take: the task runs while the deploy lock is held, and
+ * without this a command that hangs holds the deploy for Deployer's default 300 seconds per command.
+ */
+const MANIFEST_CACHE_TIMEOUT = 60;
+
+/**
  * Append one line to {{deploy_path}}/.dep/journal; false when that path exists but is no regular file (then nothing
  * is written: appending to a FIFO or a device would block or go nowhere).
  *

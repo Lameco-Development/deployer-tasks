@@ -205,13 +205,20 @@ Restarts supervisor.
 
 ### lameco:clear_manifest_cache
 
-Clears the cached asset manifest of a Craft CMS release after the switch.
+Clears the cached asset manifest of a Craft CMS release after the switch, with the caches rendered from it.
 
-- Runs `craft clear-caches/vite-file-cache` (craft-vite) and/or `craft clear-caches/twigpack-manifest-cache` (craft-twigpack), then `craft blitz/cache/clear` when Blitz is installed; the options come from `craft clear-caches`, so only installed and enabled plugins count. Skips projects without either cache and non-Craft projects.
-- Skips with a warning when PHP-FPM is not restarted (`lameco_restart_php` false or no `lameco_php_config`): workers of the previous release could fill the cache again.
+- Asks `craft clear-caches` which caches exist, so only installed and enabled plugins count. Then, in this order:
+  1. `craft clear-caches/vite-file-cache` (craft-vite) and/or `craft clear-caches/twigpack-manifest-cache` (craft-twigpack).
+  2. `craft invalidate-tags/template`: the template caches (`{% cache %}`). Sites keep the 404 page in one, and Blitz does not cache 404s.
+  3. `craft blitz/cache/clear`, when Blitz is installed.
+- Does nothing on non-Craft projects and on projects without either manifest cache.
+- Skips with a warning when there is a manifest cache to clear but PHP-FPM is not restarted on the host (`lameco_restart_php` false, no `lameco_php_config`, or `lameco:restart_php` disabled or not selected for the host): workers of the previous release could fill the cache again.
+- Runs after `deploy:symlink`, after `lameco:restart_php` and `lameco:restart_supervisor`, before `deploy:unlock`. Between the switch and the restart, a PHP-FPM worker of the previous release can cache that release's manifest under the key the new release reads (the manifest path through `current`); pages then reference asset files that no longer exist.
+- It narrows that window, it does not close it: a request that read the stale manifest before the clear and ends after the Blitz clear still stores a stale page. The real fix is in the project: `manifestPath` on `@root` instead of `@webroot`, so every release reads its own manifest.
+- Cost per deploy, while the deploy lock is held: the list call, one clear per manifest cache, the template-cache invalidation and the Blitz clear, each a Craft console command with a timeout of 60 seconds. Every `{% cache %}` fragment is rendered again afterwards. The Blitz clear is cheap only where Blitz stores its pages inside the release (`web/cache/blitz`, the starter kit's layout), because the new release then has only a few pages; where Blitz stores them outside the release, the whole page cache is emptied on every deploy.
 - The commands' output is discarded, as in `lameco:rollback`.
-- Runs after `deploy:symlink`, after `lameco:restart_php` and `lameco:restart_supervisor`. Between the switch and the restart, a PHP-FPM worker of the previous release can cache that release's manifest under the key the new release reads (the manifest path through `current`); pages then reference asset files that no longer exist. Sites with `manifestPath` on `@root` instead of `@webroot` avoid this at the source.
-- A failure is reported as a warning (Blitz is then not cleared); the deploy is not marked failed, because the release is already live.
+- Never fails the deploy, because the release is already live. A failure is a warning that names the step that failed (the list, a manifest clear, the template caches or Blitz) and what was done before it; the steps after it do not run. When the list cannot be read (Craft does not boot, or the output is not the list), that is reported too and nothing is cleared.
+- To turn it off, for example on a project that reads the manifest from `@root`, add to the project's `deploy.php`: `task('lameco:clear_manifest_cache')->disable();`
 
 ---
 
@@ -339,7 +346,7 @@ A rollback ignores the hold and leaves it in place.
 - `lameco:build_assets` runs before `deploy:symlink`
 - `lameco:upload_assets` runs after `lameco:build_assets`
 - `lameco:restart_php` and `lameco:restart_supervisor` run after `deploy:symlink`, before `deploy:cleanup`
-- `lameco:clear_manifest_cache` runs after `deploy:symlink`, after the restarts
+- `lameco:clear_manifest_cache` runs after `deploy:symlink`, after the restarts and before `deploy:unlock`
 - `crontab:sync` and `lameco:update_htpasswd` run after `deploy:success`
 - `lameco:hold:check` runs after `deploy:lock`, `lameco:hold:recheck` last before `deploy:symlink`, and `lameco:hold:unlock_refused` after `deploy:failed`
 - `lameco:mark_unpublished_bad` runs first after `deploy:failed`
