@@ -705,19 +705,33 @@ task('lameco:clear_manifest_cache', function (): void {
     // after the Blitz clear still stores a stale page. Reading the manifest from the release (manifestPath on @root)
     // is the real fix. Such a site is not affected, but this task cannot tell and clears its caches all the same.
 
-    // The release is live already: every failure is reported, never turned into a failed deploy. The commands send
-    // their output nowhere, as in lameco:rollback: -v and --log would show it; a failure still counts by exit code.
+    // The release is live already: every failure is reported, never turned into a failed deploy. The commands' output
+    // stays on the server, as in lameco:rollback: Craft's errors can hold paths and connection details, and -v and
+    // --log would show them.
     $step = 'craft clear-caches (listing the caches)';
     $done = [];
-    $clear = function (string $command) use (&$step, &$done): void {
+    $failed = [];
+    // One Craft command; false when it failed. Craft's clear-caches actions catch their own errors, report them on
+    // stderr and still exit 0, so stderr is checked on the server for those reports: exit 70 stands for "Craft said
+    // it failed". --color=0: with colour on, Craft wraps what it prints in escape codes.
+    $clear = function (string $command) use (&$step, &$done, &$failed): bool {
         $step = 'craft ' . $command;
-        run('{{bin/php}} {{current_path}}/craft ' . $command . ' --interactive=0 >/dev/null 2>&1', timeout: MANIFEST_CACHE_TIMEOUT);
+        try {
+            run('errors=$({{bin/php}} {{current_path}}/craft ' . $command . ' --interactive=0 --color=0 2>&1 >/dev/null) || exit $?; case "$errors" in *"Error clearing cache"*|*"Could not clear the directory"*) exit 70 ;; esac', timeout: MANIFEST_CACHE_TIMEOUT);
+        } catch (RunException|TimeoutException $exception) {
+            $reported = $exception instanceof RunException && $exception->getExitCode() === 70;
+            $failed[] = $step . ' (' . ($reported ? 'Craft reported an error' : failureSummary($exception)) . ')';
+
+            return false;
+        }
         $done[] = $step;
+
+        return true;
     };
     try {
         // Ask Craft which caches it has: a plugin that is in vendor/ but not installed or enabled has no option. A
         // Craft that cannot boot exits non-zero, which is reported below.
-        $options = run('{{bin/php}} {{current_path}}/craft clear-caches --interactive=0 2>/dev/null', timeout: MANIFEST_CACHE_TIMEOUT);
+        $options = run('{{bin/php}} {{current_path}}/craft clear-caches --interactive=0 --color=0 2>/dev/null', timeout: MANIFEST_CACHE_TIMEOUT);
         $has = static fn (string $option): bool => preg_match('/^- ' . preg_quote($option, '/') . '\s/m', $options) === 1;
         if (! $has('data')) {
             // Craft always lists its data caches: without them this is not a list this task can read.
@@ -732,25 +746,35 @@ task('lameco:clear_manifest_cache', function (): void {
 
         // Without a PHP restart, workers of the previous release live on and can store its manifest again right after a
         // clear: this task would only look like protection. The options alone do not tell whether the restart runs: a
-        // project can disable lameco:restart_php or keep it from this host with ->select().
+        // project can disable lameco:restart_php or keep it from this host with ->select(). Those are asked first: on
+        // such a host lameco_php_config need not resolve (it reads http_user).
         $step = 'the check whether PHP-FPM is restarted';
         $restart = task('lameco:restart_php');
-        if (! get('lameco_restart_php') || ! get('lameco_php_config') || ! $restart->isEnabled()
-            || ! \Deployer\Selector\Selector::apply($restart->getSelector(), currentHost())) {
+        if (! $restart->isEnabled() || ! \Deployer\Selector\Selector::apply($restart->getSelector(), currentHost())
+            || ! get('lameco_restart_php') || ! get('lameco_php_config')) {
             rawWarning('lameco:clear_manifest_cache: skipped, PHP-FPM is not restarted on this host. Read the manifest from the release instead (craft-vite: manifestPath on @root).');
             return;
         }
 
+        $manifestClean = true;
         foreach ($manifestCaches as $option) {
-            $clear('clear-caches/' . $option);
+            $manifestClean = $clear('clear-caches/' . $option) && $manifestClean;
         }
-        // Only after the manifest is clean: what is rendered from now on references the new release's files.
-        $clear('invalidate-tags/template');
-        if ($has('blitz')) {
-            $clear('blitz/cache/clear');
+        // Only after the manifest is clean: what is rendered from then on references the new release's files. With a
+        // manifest that may still be stale, clearing them would only fill them with stale pages again. The two do not
+        // depend on each other: each runs and is reported on its own.
+        if ($manifestClean) {
+            $clear('invalidate-tags/template');
+            if ($has('blitz')) {
+                $clear('blitz/cache/clear');
+            }
+        }
+        if ($failed !== []) {
+            rawWarning('lameco:clear_manifest_cache: failed: ' . implode(', ', $failed) . '. Done: ' . ($done === [] ? 'nothing' : implode(', ', $done)) . '.' . ($manifestClean ? '' : ' The template caches and Blitz were left alone, because the manifest cache may still be stale.') . ' Check that the pages load their CSS and JS.');
         }
     } catch (RunException|TimeoutException $exception) {
-        rawWarning('lameco:clear_manifest_cache: ' . $step . ' failed (' . failureSummary($exception) . '). Done before it: ' . ($done === [] ? 'nothing' : implode(', ', $done)) . '; the steps after it did not run (order: manifest cache, template caches, Blitz). Check that the pages load their CSS and JS.');
+        // Only the list command gets here: the clears report their own failures.
+        rawWarning('lameco:clear_manifest_cache: ' . $step . ' failed (' . failureSummary($exception) . '), so nothing was cleared. Check that the pages load their CSS and JS.');
     } catch (\Throwable $exception) {
         // Not a failed command: a setting that does not resolve, or a bug in this task. Named as such, and still a
         // warning only.

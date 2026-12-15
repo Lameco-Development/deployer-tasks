@@ -41,14 +41,15 @@ assert() { # description test-arguments...
 
 mkdir -p "$tmp/app" "$tmp/bin" "$tmp/host"
 # The words in craft-mode: vite, twigpack and blitz put that cache in the list; boot-fails makes the list command exit
-# non-zero; other-format makes it print something else; manifest-fails and template-fails make that clear exit 1.
+# non-zero; other-format makes it print something else; manifest-fails and template-fails make that clear exit 1;
+# manifest-reports-error makes the manifest clear print Craft's error line and exit 0, as Craft's ClearCacheAction does.
 cat > "$tmp/php" << SH
 #!/usr/bin/env bash
 echo "php \$*" >> "$tmp/order.log"
 mode=" \$(cat "$tmp/craft-mode" 2>/dev/null) "
 has() { case "\$mode" in *" \$1 "*) return 0 ;; esac; return 1; }
 case "\$*" in
-  *craft\ clear-caches\ --interactive=0)
+  *craft\ clear-caches\ --interactive=0\ --color=0)
     if has boot-fails; then echo "craft-output-marker" >&2; exit 1; fi
     if has other-format; then echo "Usage: craft <route> [...options...]"; exit 0; fi
     printf 'The following caches can be cleared:\n\n'
@@ -58,7 +59,9 @@ case "\$*" in
     if has twigpack; then echo "- twigpack-manifest-cache  Twigpack Manifest Cache"; fi
     if has vite; then echo "- vite-file-cache          Vite Cache"; fi
     exit 0 ;;
-  *clear-caches/vite-file-cache*) if has manifest-fails; then exit 1; fi ;;
+  *clear-caches/vite-file-cache*)
+    if has manifest-fails; then exit 1; fi
+    if has manifest-reports-error; then echo "Error clearing cache Vite Cache: craft-output-marker" >&2; exit 0; fi ;;
   *invalidate-tags/template*) if has template-fails; then exit 1; fi ;;
 esac
 echo "craft-output-marker"
@@ -94,7 +97,9 @@ variant no-restart.php "set('lameco_restart_php', false);"
 variant restart-disabled.php "task('lameco:restart_php')->disable();"
 variant restart-elsewhere.php "task('lameco:restart_php')->select('stage=staging');"
 variant task-disabled.php "task('lameco:clear_manifest_cache')->disable();"
-variant setting-throws.php "task('lameco:restart_php')->disable(); set('lameco_php_config', function () { throw new \\LogicException('no command'); });"
+variant restart-disabled-no-config.php "task('lameco:restart_php')->disable(); set('lameco_php_config', function () { throw new \\LogicException('no http_user'); });"
+# Only this task runs php in e2e:publish, so the setting throws there and nowhere before it.
+variant setting-throws.php "set('bin/php', function () { throw new \\LogicException('no command'); });"
 
 craft_mode() { printf '%s' "$1" > "$tmp/craft-mode"; rm -f "$tmp/order.log"; }
 
@@ -128,7 +133,8 @@ check "a release with craft-vite and Blitz publishes" pass "lameco:clear_manifes
 in_order "the caches are cleared after the restarts: manifest, template caches, Blitz" \
   "sudo systemctl restart" "supervisorctl" "craft clear-caches/vite-file-cache --interactive=0" \
   "craft invalidate-tags/template --interactive=0" "craft blitz/cache/clear --interactive=0"
-assert "the list is asked before the restart is checked or anything is cleared" "$(first_line 'craft clear-caches --interactive=0')" -lt "$(first_line 'clear-caches/vite-file-cache')"
+assert "the list is asked before anything is cleared, without colour" "$(first_line 'craft clear-caches --interactive=0 --color=0')" -lt "$(first_line 'clear-caches/vite-file-cache')"
+assert "the clear commands run without colour" -z "$(cleared | grep -vF -- '--color=0')"
 assert "a clean run warns about nothing" -z "$(warnings)"
 assert "the output of the clear commands is not echoed with -vvv" -z "$(grep -F 'craft-output-marker' "$tmp/last-output.log")"
 
@@ -145,8 +151,9 @@ check "a release without a manifest cache publishes" pass "lameco:clear_manifest
 assert "nothing is cleared without a manifest cache" -z "$(cleared)"
 assert "no warning without a manifest cache, also without a PHP restart" -z "$(warnings)"
 
-# A manifest cache, but PHP-FPM is not restarted: by the option, by ->disable(), by ->select().
-for deploy_file in no-restart.php restart-disabled.php restart-elsewhere.php; do
+# A manifest cache, but PHP-FPM is not restarted: by the option, by ->disable(), by ->select(), and by ->disable() on
+# a host where lameco_php_config does not resolve (it is not read there).
+for deploy_file in no-restart.php restart-disabled.php restart-elsewhere.php restart-disabled-no-config.php; do
   craft_mode "vite blitz"
   check "$deploy_file: the clear is skipped with a warning" pass "lameco:clear_manifest_cache: skipped, PHP-FPM is not restarted" "$dep" -f "$deploy_file" e2e:publish production
   assert "$deploy_file: php-fpm was not restarted" -z "$(grep -F 'systemctl restart' "$tmp/order.log")"
@@ -155,7 +162,7 @@ done
 
 # Craft cannot boot: the list command exits non-zero. A warning that names the step; the publish still succeeds.
 craft_mode "vite blitz boot-fails"
-check "a failed list is reported, not turned into a failed deploy" pass "lameco:clear_manifest_cache: craft clear-caches (listing the caches) failed (RunException, exit code 1). Done before it: nothing" "$dep" e2e:publish production -vvv
+check "a failed list is reported, not turned into a failed deploy" pass "lameco:clear_manifest_cache: craft clear-caches (listing the caches) failed (RunException, exit code 1), so nothing was cleared" "$dep" e2e:publish production -vvv
 assert "nothing is cleared after a failed list" -z "$(cleared)"
 assert "the error output of the list command is not echoed with -vvv" -z "$(grep -F 'craft-output-marker' "$tmp/last-output.log")"
 
@@ -164,18 +171,31 @@ craft_mode "vite blitz other-format"
 check "a list without the data caches is reported" pass "lameco:clear_manifest_cache: the output of craft clear-caches was not recognised" "$dep" e2e:publish production
 assert "nothing is cleared after an unrecognised list" -z "$(cleared)"
 
-# A clear that fails: the warning names it and what ran before it; the steps after it do not run.
+# A manifest clear that fails: the warning names it, and the template caches and Blitz are left alone.
 craft_mode "vite blitz manifest-fails"
-check "a failed manifest clear is reported by name" pass "lameco:clear_manifest_cache: craft clear-caches/vite-file-cache failed (RunException, exit code 1). Done before it: nothing" "$dep" e2e:publish production
+check "a failed manifest clear is reported by name" pass "lameco:clear_manifest_cache: failed: craft clear-caches/vite-file-cache (RunException, exit code 1). Done: nothing. The template caches and Blitz were left alone" "$dep" e2e:publish production
 assert "the template caches and Blitz are left alone after a failed manifest clear" -z "$(grep -E 'invalidate-tags|blitz/cache/clear' "$tmp/order.log")"
 
+# Craft catches the error of a clear itself, prints it and exits 0: that counts as failed too, without echoing it.
+craft_mode "vite blitz manifest-reports-error"
+check "a manifest clear that Craft reports as failed is not counted as done" pass "lameco:clear_manifest_cache: failed: craft clear-caches/vite-file-cache (Craft reported an error). Done: nothing. The template caches and Blitz were left alone" "$dep" e2e:publish production -vvv
+assert "the template caches and Blitz are left alone after a reported error" -z "$(grep -E 'invalidate-tags|blitz/cache/clear' "$tmp/order.log")"
+assert "the error Craft printed is not echoed with -vvv" -z "$(grep -F 'craft-output-marker' "$tmp/last-output.log")"
+
+# One manifest cache fails, the other is still cleared; the rest is left alone.
+craft_mode "vite twigpack blitz manifest-fails"
+check "the other manifest cache is still cleared after a failed one" pass "lameco:clear_manifest_cache: failed: craft clear-caches/vite-file-cache (RunException, exit code 1). Done: craft clear-caches/twigpack-manifest-cache. The template caches and Blitz were left alone" "$dep" e2e:publish production
+assert "the template caches and Blitz are left alone while one manifest cache may be stale" -z "$(grep -E 'invalidate-tags|blitz/cache/clear' "$tmp/order.log")"
+
+# With a clean manifest the template caches and Blitz do not depend on each other: Blitz is cleared after a failed
+# invalidation.
 craft_mode "vite blitz template-fails"
-check "a failed template-cache invalidation is reported by name" pass "lameco:clear_manifest_cache: craft invalidate-tags/template failed (RunException, exit code 1). Done before it: craft clear-caches/vite-file-cache" "$dep" e2e:publish production
-assert "Blitz is left alone after a failed template-cache invalidation" -z "$(grep -F 'blitz/cache/clear' "$tmp/order.log")"
+check "a failed template-cache invalidation is reported by name, and Blitz is still cleared" pass "lameco:clear_manifest_cache: failed: craft invalidate-tags/template (RunException, exit code 1). Done: craft clear-caches/vite-file-cache, craft blitz/cache/clear. Check" "$dep" e2e:publish production
+assert "Blitz is cleared after a failed template-cache invalidation" -n "$(grep -F 'blitz/cache/clear' "$tmp/order.log")"
 
 # Something else than a failed command (here a setting that throws): named as such, and still only a warning.
 craft_mode "vite blitz"
-check "an unexpected error is reported as one, not turned into a failed deploy" pass "lameco:clear_manifest_cache: unexpected LogicException (setting-throws.php:4) at the check whether PHP-FPM is restarted, not a failed command" "$dep" -f setting-throws.php e2e:publish production
+check "an unexpected error is reported as one, not turned into a failed deploy" pass "lameco:clear_manifest_cache: unexpected LogicException (setting-throws.php:4) at craft clear-caches (listing the caches), not a failed command" "$dep" -f setting-throws.php e2e:publish production
 assert "nothing is cleared after an unexpected error" -z "$(cleared)"
 
 # A project turns the task off in its own deploy.php.

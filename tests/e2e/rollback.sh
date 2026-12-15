@@ -76,7 +76,7 @@ case "\$*" in
     echo "No new migrations found." ;;
   # The list lameco:clear_manifest_cache asks for: no manifest cache, so that task clears nothing here (its own
   # cases are in clear-manifest-cache.sh).
-  *craft\ clear-caches\ --interactive=0) echo "- data  Data caches" ;;
+  *craft\ clear-caches\ --interactive=0\ --color=0) echo "- data  Data caches" ;;
   *clear*) echo "aftercare-output-marker" >&2 ;;
   *artisan\ --version*) echo "Laravel Framework 11.0.0" ;;
   *console\ --version*) echo "Symfony 7.2.0 (env: prod, debug: false)" ;;
