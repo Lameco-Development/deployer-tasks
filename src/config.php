@@ -104,7 +104,8 @@ set('lameco_upload_dirs', function () {
 set('lameco_assets_dirs', ['{{lameco_public_dir}}/dist']);
 set('lameco_assets_files', []);
 set('lameco_assets_build_flags', '');
-// Corepack version installed when the build's Node.js does not bundle it (Node 25 and later).
+// Corepack version installed when the build's Node.js does not bundle it (Node 25 and later). 0.37.0 declares
+// Node ^22.22.2 || ^24.15.0 || >=26.0.0: on Node 25 npm only warns (EBADENGINE).
 // Pinned so every deploy builds with a reviewed version; raise it deliberately.
 set('lameco_corepack_version', '0.37.0');
 

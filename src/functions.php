@@ -167,6 +167,26 @@ function resolveSshIdentityFile(\Deployer\Host\Host $host): ?string
 }
 
 /**
+ * The Node.js version in the contents of an `.nvmrc`: its first line that is not empty and not a comment.
+ *
+ * nvm allows comment lines (`# ...`); the whole file would not be a version `nvm use` accepts.
+ *
+ * @param string $contents Contents of `.nvmrc`.
+ * @return string The version, or '' when the file holds none.
+ */
+function nvmrcVersion(string $contents): string
+{
+    foreach (preg_split('/\R/', $contents) ?: [] as $line) {
+        $line = trim($line);
+        if ($line !== '' && ! str_starts_with($line, '#')) {
+            return $line;
+        }
+    }
+
+    return '';
+}
+
+/**
  * Determine if the given Node.js version supports Corepack.
  *
  * Accepts what `.nvmrc` may hold for nvm: with or without the leading "v", and a bare major or

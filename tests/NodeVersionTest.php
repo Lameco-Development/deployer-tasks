@@ -7,6 +7,7 @@ namespace Deployer\Tests;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use function Deployer\nodeSupportsCorepack;
+use function Deployer\nvmrcVersion;
 
 final class NodeVersionTest extends TestCase
 {
@@ -32,5 +33,24 @@ final class NodeVersionTest extends TestCase
     public function testCorepackSupportFollowsTheNvmrcVersion(string $version, bool $expected): void
     {
         self::assertSame($expected, nodeSupportsCorepack($version));
+    }
+
+    /**
+     * @return iterable<string, array{string, string}>
+     */
+    public static function nvmrcFiles(): iterable
+    {
+        yield 'plain' => ["v26.13.1\n", 'v26.13.1'];
+        yield 'CRLF' => ["26.13.1\r\n", '26.13.1'];
+        yield 'comment first' => ["# pinned for the build\n\nlts/*\n", 'lts/*'];
+        yield 'several lines' => ["24\n# later: 26\n26\n", '24'];
+        yield 'only comments' => ["# none\n", ''];
+        yield 'empty' => ['', ''];
+    }
+
+    #[DataProvider('nvmrcFiles')]
+    public function testNvmrcVersionIsTheFirstLineThatIsNotAComment(string $contents, string $expected): void
+    {
+        self::assertSame($expected, nvmrcVersion($contents));
     }
 }

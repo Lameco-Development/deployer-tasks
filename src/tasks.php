@@ -543,17 +543,20 @@ task('lameco:build_assets', function (): void {
         throw new \RuntimeException('.nvmrc file not found.');
     }
 
-    $nodeVersion = trim(file_get_contents('.nvmrc'));
+    $nodeVersion = nvmrcVersion((string) file_get_contents('.nvmrc'));
     if ($nodeVersion === '') {
-        throw new \RuntimeException('.nvmrc file is empty.');
+        throw new \RuntimeException('.nvmrc file has no version.');
     }
 
     writeln('Using Node.js version: ' . $nodeVersion);
 
     $nodeVersionArg = escapeshellarg($nodeVersion);
     $nvmInit = 'export NVM_DIR="${NVM_DIR:-$HOME/.nvm}" && [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"';
-    $runWithNvm = function (string $command) use ($nvmInit, $nodeVersionArg): string {
-        $fullCommand = $nvmInit . ' && nvm use ' . $nodeVersionArg . ' >/dev/null && ' . $command;
+    // Directories put in front of PATH after `nvm use`: the Corepack this task installs itself, and its shims.
+    $extraPath = [];
+    $runWithNvm = function (string $command) use ($nvmInit, $nodeVersionArg, &$extraPath): string {
+        $path = $extraPath === [] ? '' : 'export PATH=' . implode(':', $extraPath) . ':"$PATH" && ';
+        $fullCommand = $nvmInit . ' && nvm use ' . $nodeVersionArg . ' >/dev/null && ' . $path . $command;
         return 'bash -lc ' . escapeshellarg($fullCommand);
     };
 
@@ -570,19 +573,33 @@ task('lameco:build_assets', function (): void {
         runLocally('bash -lc ' . escapeshellarg($nvmInit . ' && nvm install ' . $nodeVersionArg));
     }
 
-    // Resolve aliases such as lts/* or node to the concrete version nvm picked.
-    $resolvedNodeVersion = trim(runLocally($runWithNvm('node --version')));
+    // Resolve aliases such as lts/* or node to the concrete version nvm picked. The last line only: a login shell's
+    // profile can print before it.
+    $versionLines = preg_split('/\R/', trim(runLocally($runWithNvm('node --version')))) ?: [''];
+    $resolvedNodeVersion = trim((string) end($versionLines));
     $supportsCorepack = nodeSupportsCorepack($resolvedNodeVersion);
 
     if ($supportsCorepack) {
-        // Node 25 and later no longer ship Corepack; install the pinned version with that Node's npm when it is missing.
-        if (! testLocally($runWithNvm('command -v corepack >/dev/null'))) {
-            writeln('Corepack is not bundled with this Node.js version. Installing it...');
-            $corepack = escapeshellarg('corepack@' . get('lameco_corepack_version'));
-            runLocally($runWithNvm('npm install --global --no-audit --no-fund ' . $corepack));
+        if (testLocally($runWithNvm('command -v corepack >/dev/null'))) {
+            writeln('Enabling Corepack...');
+            runLocally($runWithNvm('corepack enable'));
+        } else {
+            // Node 25 and later no longer bundle Corepack. The pinned version goes into a directory of its own, with
+            // its shims, in front of PATH for this build only: a global npm install would refuse to overwrite a pnpm
+            // or yarn that npm installed globally before (EEXIST), and would change the developer's Node install.
+            $version = (string) get('lameco_corepack_version');
+            if (preg_match('/^[0-9A-Za-z.+-]+$/', $version) !== 1) {
+                throw new \RuntimeException('lameco_corepack_version "' . $version . '" is not a version.');
+            }
+            $dir = '"$HOME/.cache/lameco-corepack/' . $version . '"';
+            if (! testLocally($runWithNvm('[ -x ' . $dir . '/node_modules/.bin/corepack ]'))) {
+                writeln('Corepack is not bundled with this Node.js version. Installing Corepack ' . $version . '...');
+                runLocally($runWithNvm('npm install --prefix ' . $dir . ' --no-save --no-audit --no-fund --no-package-lock ' . escapeshellarg('corepack@' . $version)));
+            }
+            writeln('Enabling Corepack...');
+            runLocally($runWithNvm('mkdir -p ' . $dir . '/shims && ' . $dir . '/node_modules/.bin/corepack enable --install-directory ' . $dir . '/shims'));
+            $extraPath = [$dir . '/shims', $dir . '/node_modules/.bin'];
         }
-        writeln('Enabling Corepack...');
-        runLocally($runWithNvm('corepack enable'));
     }
 
     $packageManager = resolvePackageManager();
