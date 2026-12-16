@@ -42,7 +42,9 @@ assert() { # description test-arguments...
 mkdir -p "$tmp/app" "$tmp/bin" "$tmp/host"
 # The words in craft-mode: vite, twigpack and blitz put that cache in the list; boot-fails makes the list command exit
 # non-zero; other-format makes it print something else; manifest-fails and template-fails make that clear exit 1;
-# manifest-reports-error makes the manifest clear print Craft's error line and exit 0, as Craft's ClearCacheAction does.
+# manifest-reports-error makes the manifest clear print Craft's error line and exit 0, as Craft's ClearCacheAction does;
+# list-leaks makes the list print a line that is not a cache (a PHP warning on stdout) and boot-fails-stdout makes it
+# print a fatal on stdout and exit 255, as PHP CLI does with display_errors on.
 cat > "$tmp/php" << SH
 #!/usr/bin/env bash
 echo "php \$*" >> "$tmp/order.log"
@@ -51,6 +53,8 @@ has() { case "\$mode" in *" \$1 "*) return 0 ;; esac; return 1; }
 case "\$*" in
   *craft\ clear-caches\ --interactive=0\ --color=0)
     if has boot-fails; then echo "craft-output-marker" >&2; exit 1; fi
+    if has boot-fails-stdout; then echo "PHP Fatal error: craft-output-marker"; exit 255; fi
+    if has list-leaks; then echo "PHP Warning: craft-output-marker"; fi
     if has other-format; then echo "Usage: craft <route> [...options...]"; exit 0; fi
     printf 'The following caches can be cleared:\n\n'
     if has blitz; then echo "- blitz                    Blitz cache"; fi
@@ -165,6 +169,17 @@ craft_mode "vite blitz boot-fails"
 check "a failed list is reported, not turned into a failed deploy" pass "lameco:clear_manifest_cache: craft clear-caches (listing the caches) failed (RunException, exit code 1), so nothing was cleared" "$dep" e2e:publish production -vvv
 assert "nothing is cleared after a failed list" -z "$(cleared)"
 assert "the error output of the list command is not echoed with -vvv" -z "$(grep -F 'craft-output-marker' "$tmp/last-output.log")"
+
+# A fatal at boot on stdout: reported by exit code, the fatal itself is not echoed.
+craft_mode "vite blitz boot-fails-stdout"
+check "a boot fatal on stdout is reported, not turned into a failed deploy" pass "lameco:clear_manifest_cache: craft clear-caches (listing the caches) failed (RunException, exit code 255), so nothing was cleared" "$dep" e2e:publish production -vvv
+assert "the stdout of a failed list is not echoed with -vvv" -z "$(grep -F 'craft-output-marker' "$tmp/last-output.log")"
+
+# Lines in the list that are not caches stay on the server; the caches are still found and cleared.
+craft_mode "vite blitz list-leaks"
+check "a list with other lines on stdout publishes" pass "lameco:clear_manifest_cache" "$dep" e2e:publish production -vvv
+assert "only the cache lines of the list come back with -vvv" -z "$(grep -F 'craft-output-marker' "$tmp/last-output.log")"
+assert "the caches are still cleared when the list has other lines" -n "$(cleared | grep -F 'blitz/cache/clear')"
 
 # Exit 0, but not the list: Craft always lists its data caches.
 craft_mode "vite blitz other-format"

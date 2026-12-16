@@ -707,19 +707,19 @@ task('lameco:clear_manifest_cache', function (): void {
 
     // The release is live already: every failure is reported, never turned into a failed deploy. The commands' output
     // stays on the server, as in lameco:rollback: Craft's errors can hold paths and connection details, and -v and
-    // --log would show them.
+    // --log would show them. Only the cache lines of the list come back (PHP prints a fatal at boot on stdout).
     $step = 'craft clear-caches (listing the caches)';
     $done = [];
     $failed = [];
     // One Craft command; false when it failed. Craft's clear-caches actions catch their own errors, report them on
-    // stderr and still exit 0, so stderr is checked on the server for those reports: exit 70 stands for "Craft said
-    // it failed". --color=0: with colour on, Craft wraps what it prints in escape codes.
+    // stderr and still exit 0, so stderr is checked on the server for those reports: exit 3 stands for "Craft said
+    // it failed" (not 70: that is Yii's ExitCode::SOFTWARE, which a command can return itself). --color=0: with colour on, Craft wraps what it prints in escape codes.
     $clear = function (string $command) use (&$step, &$done, &$failed): bool {
         $step = 'craft ' . $command;
         try {
-            run('errors=$({{bin/php}} {{current_path}}/craft ' . $command . ' --interactive=0 --color=0 2>&1 >/dev/null) || exit $?; case "$errors" in *"Error clearing cache"*|*"Could not clear the directory"*) exit 70 ;; esac', timeout: MANIFEST_CACHE_TIMEOUT);
+            run('errors=$({{bin/php}} {{current_path}}/craft ' . $command . ' --interactive=0 --color=0 2>&1 >/dev/null) || exit $?; case "$errors" in *"Error clearing cache"*|*"Could not clear the directory"*) exit 3 ;; esac', timeout: MANIFEST_CACHE_TIMEOUT);
         } catch (RunException|TimeoutException $exception) {
-            $reported = $exception instanceof RunException && $exception->getExitCode() === 70;
+            $reported = $exception instanceof RunException && $exception->getExitCode() === 3;
             $failed[] = $step . ' (' . ($reported ? 'Craft reported an error' : failureSummary($exception)) . ')';
 
             return false;
@@ -731,7 +731,7 @@ task('lameco:clear_manifest_cache', function (): void {
     try {
         // Ask Craft which caches it has: a plugin that is in vendor/ but not installed or enabled has no option. A
         // Craft that cannot boot exits non-zero, which is reported below.
-        $options = run('{{bin/php}} {{current_path}}/craft clear-caches --interactive=0 --color=0 2>/dev/null', timeout: MANIFEST_CACHE_TIMEOUT);
+        $options = run('list=$({{bin/php}} {{current_path}}/craft clear-caches --interactive=0 --color=0 2>/dev/null) || exit $?; printf \'%s\\n\' "$list" | grep -E \'^- [a-z0-9-]+ \' || true', timeout: MANIFEST_CACHE_TIMEOUT);
         $has = static fn (string $option): bool => preg_match('/^- ' . preg_quote($option, '/') . '\s/m', $options) === 1;
         if (! $has('data')) {
             // Craft always lists its data caches: without them this is not a list this task can read.
@@ -770,11 +770,13 @@ task('lameco:clear_manifest_cache', function (): void {
             }
         }
         if ($failed !== []) {
-            rawWarning('lameco:clear_manifest_cache: failed: ' . implode(', ', $failed) . '. Done: ' . ($done === [] ? 'nothing' : implode(', ', $done)) . '.' . ($manifestClean ? '' : ' The template caches and Blitz were left alone, because the manifest cache may still be stale.') . ' Check that the pages load their CSS and JS.');
+            rawWarning('lameco:clear_manifest_cache: failed: ' . implode(', ', $failed) . '. Done: ' . ($done === [] ? 'nothing' : implode(', ', $done)) . '.' . ($manifestClean ? '' : ' The template caches' . ($has('blitz') ? ' and Blitz were' : ' were') . ' left alone, because the manifest cache may still be stale.') . ' Check that the pages load their CSS and JS.');
         }
     } catch (RunException|TimeoutException $exception) {
         // Only the list command gets here: the clears report their own failures.
         rawWarning('lameco:clear_manifest_cache: ' . $step . ' failed (' . failureSummary($exception) . '), so nothing was cleared. Check that the pages load their CSS and JS.');
+    } catch (GracefulShutdownException $exception) {
+        throw $exception;
     } catch (\Throwable $exception) {
         // Not a failed command: a setting that does not resolve, or a bug in this task. Named as such, and still a
         // warning only.
