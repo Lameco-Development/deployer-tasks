@@ -40,6 +40,9 @@ before "php-fpm restarts after the switch" deploy:symlink lameco:restart_php
 before "php-fpm restarts before the previous release is removed" lameco:restart_php deploy:cleanup
 before "supervisor restarts after the switch" deploy:symlink lameco:restart_supervisor
 before "supervisor restarts before the previous release is removed" lameco:restart_supervisor deploy:cleanup
+before "the manifest cache is cleared after the php-fpm restart" lameco:restart_php lameco:clear_manifest_cache
+before "the manifest cache is cleared after the supervisor restart" lameco:restart_supervisor lameco:clear_manifest_cache
+before "the manifest cache is cleared before the deploy lock is released" lameco:clear_manifest_cache deploy:unlock
 before "current_path is prepared before deploy:setup" lameco:prepare_current deploy:setup
 before "the hold is checked under the lock" deploy:lock lameco:hold:check
 before "the hold is checked before a release is created" lameco:hold:check deploy:release

@@ -4,6 +4,7 @@ namespace Deployer;
 
 use Deployer\Exception\GracefulShutdownException;
 use Deployer\Exception\RunException;
+use Deployer\Exception\TimeoutException;
 
 require_once __DIR__ . '/config.php';
 require_once __DIR__ . '/functions.php';
@@ -682,6 +683,107 @@ task('lameco:restart_supervisor', function (): void {
     }
 });
 
+// Clear the cached Vite/Twigpack manifest (with the template caches and Blitz) of a Craft release, after the PHP
+// restart.
+desc('Clear the cached asset manifest, template caches and Blitz after the switch (Craft CMS)');
+task('lameco:clear_manifest_cache', function (): void {
+    if (get('lameco_project_type') !== 'craftcms') {
+        return;
+    }
+
+    // craft-vite and craft-twigpack cache the manifest in Craft's data cache, keyed by its path. With the manifest
+    // on @webroot that path runs through `current`, so every release uses the same key. A PHP-FPM worker still on the
+    // previous release (realpath cache) that handles a request between deploy:symlink and lameco:restart_php can
+    // store the previous release's manifest under that key, with the new file's mtime as its dependency; pages then
+    // point at asset files that no longer exist, for up to the cache duration. Clearing it after the restart, when
+    // no worker of the previous release is left, drops such an entry. What was rendered with it goes too: the
+    // template caches ({% cache %}; sites keep the 404 page in one, and Blitz does not cache 404s) and the Blitz
+    // pages. In the kit's layout Blitz stores its pages in the release (web/cache/blitz), so the new release has
+    // only those few.
+    //
+    // This narrows the window, it does not close it: a request that read the stale entry before the clear and ends
+    // after the Blitz clear still stores a stale page. Reading the manifest from the release (manifestPath on @root)
+    // is the real fix. Such a site is not affected, but this task cannot tell and clears its caches all the same.
+
+    // The release is live already: every failure is reported, never turned into a failed deploy. The commands' output
+    // stays on the server, as in lameco:rollback: Craft's errors can hold paths and connection details, and -v and
+    // --log would show them. Only the cache lines of the list come back (PHP prints a fatal at boot on stdout).
+    $step = 'craft clear-caches (listing the caches)';
+    $done = [];
+    $failed = [];
+    // One Craft command; false when it failed. Craft's clear-caches actions catch their own errors, report them on
+    // stderr and still exit 0, so stderr is checked on the server for those reports: exit 3 stands for "Craft said
+    // it failed" (not 70: that is Yii's ExitCode::SOFTWARE, which a command can return itself). --color=0: with colour on, Craft wraps what it prints in escape codes.
+    $clear = function (string $command) use (&$step, &$done, &$failed): bool {
+        $step = 'craft ' . $command;
+        try {
+            run('errors=$({{bin/php}} {{current_path}}/craft ' . $command . ' --interactive=0 --color=0 2>&1 >/dev/null) || exit $?; case "$errors" in *"Error clearing cache"*|*"Could not clear the directory"*) exit 3 ;; esac', timeout: MANIFEST_CACHE_TIMEOUT);
+        } catch (RunException|TimeoutException $exception) {
+            $reported = $exception instanceof RunException && $exception->getExitCode() === 3;
+            $failed[] = $step . ' (' . ($reported ? 'Craft reported an error' : failureSummary($exception)) . ')';
+
+            return false;
+        }
+        $done[] = $step;
+
+        return true;
+    };
+    try {
+        // Ask Craft which caches it has: a plugin that is in vendor/ but not installed or enabled has no option. A
+        // Craft that cannot boot exits non-zero, which is reported below.
+        $options = run('list=$({{bin/php}} {{current_path}}/craft clear-caches --interactive=0 --color=0 2>/dev/null) || exit $?; printf \'%s\\n\' "$list" | grep -E \'^- [a-z0-9-]+ \' || true', timeout: MANIFEST_CACHE_TIMEOUT);
+        $has = static fn (string $option): bool => preg_match('/^- ' . preg_quote($option, '/') . '\s/m', $options) === 1;
+        if (! $has('data')) {
+            // Craft always lists its data caches: without them this is not a list this task can read.
+            rawWarning('lameco:clear_manifest_cache: the output of craft clear-caches was not recognised, so nothing was cleared. Check that the pages load their CSS and JS.');
+            return;
+        }
+
+        $manifestCaches = array_values(array_filter(['vite-file-cache', 'twigpack-manifest-cache'], $has));
+        if ($manifestCaches === []) {
+            return;
+        }
+
+        // Without a PHP restart, workers of the previous release live on and can store its manifest again right after a
+        // clear: this task would only look like protection. The options alone do not tell whether the restart runs: a
+        // project can disable lameco:restart_php or keep it from this host with ->select(). Those are asked first: on
+        // such a host lameco_php_config need not resolve (it reads http_user).
+        $step = 'the check whether PHP-FPM is restarted';
+        $restart = task('lameco:restart_php');
+        if (! $restart->isEnabled() || ! \Deployer\Selector\Selector::apply($restart->getSelector(), currentHost())
+            || ! get('lameco_restart_php') || ! get('lameco_php_config')) {
+            rawWarning('lameco:clear_manifest_cache: skipped, PHP-FPM is not restarted on this host. Read the manifest from the release instead (craft-vite: manifestPath on @root).');
+            return;
+        }
+
+        $manifestClean = true;
+        foreach ($manifestCaches as $option) {
+            $manifestClean = $clear('clear-caches/' . $option) && $manifestClean;
+        }
+        // Only after the manifest is clean: what is rendered from then on references the new release's files. With a
+        // manifest that may still be stale, clearing them would only fill them with stale pages again. The two do not
+        // depend on each other: each runs and is reported on its own.
+        if ($manifestClean) {
+            $clear('invalidate-tags/template');
+            if ($has('blitz')) {
+                $clear('blitz/cache/clear');
+            }
+        }
+        if ($failed !== []) {
+            rawWarning('lameco:clear_manifest_cache: failed: ' . implode(', ', $failed) . '. Done: ' . ($done === [] ? 'nothing' : implode(', ', $done)) . '.' . ($manifestClean ? '' : ' The template caches' . ($has('blitz') ? ' and Blitz were' : ' were') . ' left alone, because the manifest cache may still be stale.') . ' Check that the pages load their CSS and JS.');
+        }
+    } catch (RunException|TimeoutException $exception) {
+        // Only the list command gets here: the clears report their own failures.
+        rawWarning('lameco:clear_manifest_cache: ' . $step . ' failed (' . failureSummary($exception) . '), so nothing was cleared. Check that the pages load their CSS and JS.');
+    } catch (GracefulShutdownException $exception) {
+        throw $exception;
+    } catch (\Throwable $exception) {
+        // Not a failed command: a setting that does not resolve, or a bug in this task. Named as such, and still a
+        // warning only.
+        rawWarning('lameco:clear_manifest_cache: unexpected ' . failureSummary($exception) . ' (' . basename($exception->getFile()) . ':' . $exception->getLine() . ') at ' . $step . ', not a failed command. Done before it: ' . ($done === [] ? 'nothing' : implode(', ', $done)) . '. Check that the pages load their CSS and JS.');
+    }
+});
+
 // Update .htpasswd for staging environments.
 desc('Update .htpasswd for staging environments');
 task('lameco:update_htpasswd', function (): void {
@@ -1261,6 +1363,9 @@ after('lameco:build_assets', 'lameco:upload_assets');
 // empty". A failed cleanup also skipped the restart, leaving the new release behind stale caches.
 after('deploy:symlink', 'lameco:restart_php');
 after('deploy:symlink', 'lameco:restart_supervisor');
+// After the restarts: until then a worker of the previous release could cache its manifest again. Before
+// deploy:unlock, so its commands carry a timeout (MANIFEST_CACHE_TIMEOUT).
+after('deploy:symlink', 'lameco:clear_manifest_cache');
 
 before('crontab:sync', 'lameco:ensure_cron_lock_dir');
 after('deploy:success', 'crontab:sync');
