@@ -160,13 +160,14 @@ The task will prompt to select the sync scope, source, and destination from `loc
 
 Builds local assets.
 
-- Loads Node.js version from `.nvmrc`.
+- Loads Node.js version from `.nvmrc` (its first line that is not empty or a `#` comment).
 - Installs the correct Node.js version using nvm if not already installed.
 - Loads nvm in a non-interactive bash shell and runs each command with `nvm use`, so manual `nvm use` is not required.
-- Enables Corepack if supported by Node.js version (Node 14.19+, 16.9+, or >16).
-- Installs dependencies with yarn.
-- Builds assets with yarn.
-- Appends any flags set in `lameco_assets_build_flags` to the yarn build command.
+- Enables Corepack if supported by the Node.js version nvm resolved (Node 14.19+, 16.9+, or >16; aliases such as `lts/*` are resolved first). When that Node.js does not bundle Corepack (Node 25 and later), installs the version pinned in `lameco_corepack_version` into `~/.cache/lameco-corepack/<version>` (once) and puts it and its shims in front of `PATH` for this build only; the global Node install is left alone. Corepack 0.37.0 declares Node `^22.22.2 || ^24.15.0 || >=26.0.0`, so on Node 25 npm warns.
+- Fails with a clear message when the package manager is not available.
+- Runs right after `deploy:update_code`, before `deploy:vendors` and any migrations, so a failed build leaves the database untouched.
+- Installs dependencies and builds assets with the package manager from `packageManager` in `package.json` (yarn, pnpm or npm; yarn without a pin).
+- Appends any flags set in `lameco_assets_build_flags` to the build command (after `--` for npm).
 
 ---
 
@@ -310,6 +311,7 @@ A rollback ignores the hold and leaves it in place.
 - `lameco_assets_dirs`: Asset directories to upload (default: `['{{lameco_public_dir}}/dist']`)
 - `lameco_assets_files`: Asset files to upload (default: `[]`)
 - `lameco_assets_build_flags`: Extra flags to append to the yarn build command (default: `[]`)
+- `lameco_corepack_version`: Corepack version installed when the build's Node.js does not bundle it (default: `0.37.0`)
 - `lameco_restart_php`: Enable/disable PHP-FPM restart (default: true)
 - `lameco_php_config`: PHP-FPM systemd service name (default: `php-fpm-{{http_user}}.service`)
 - `lameco_restart_supervisor`: Enable/disable supervisor restart (default: true)
@@ -324,7 +326,7 @@ A rollback ignores the hold and leaves it in place.
 - `lameco:prepare_current` runs before `deploy:setup`
 - `lameco:remove_stub_release` runs after `deploy:symlink`
 - `lameco:db_download`, `lameco:db_credentials`, `lameco:download`, and `lameco:upload` depend on `lameco:load`
-- `lameco:build_assets` runs before `deploy:symlink`
+- `lameco:build_assets` runs after `deploy:update_code`, before `deploy:vendors` and the migrations
 - `lameco:upload_assets` runs after `lameco:build_assets`
 - `lameco:restart_php` and `lameco:restart_supervisor` run after `deploy:symlink`, before `deploy:cleanup`
 - `crontab:sync` and `lameco:update_htpasswd` run after `deploy:success`

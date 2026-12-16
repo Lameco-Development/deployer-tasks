@@ -543,17 +543,20 @@ task('lameco:build_assets', function (): void {
         throw new \RuntimeException('.nvmrc file not found.');
     }
 
-    $nodeVersion = trim(file_get_contents('.nvmrc'));
+    $nodeVersion = nvmrcVersion((string) file_get_contents('.nvmrc'));
     if ($nodeVersion === '') {
-        throw new \RuntimeException('.nvmrc file is empty.');
+        throw new \RuntimeException('.nvmrc file has no version.');
     }
 
     writeln('Using Node.js version: ' . $nodeVersion);
 
     $nodeVersionArg = escapeshellarg($nodeVersion);
     $nvmInit = 'export NVM_DIR="${NVM_DIR:-$HOME/.nvm}" && [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"';
-    $runWithNvm = function (string $command) use ($nvmInit, $nodeVersionArg): string {
-        $fullCommand = $nvmInit . ' && nvm use ' . $nodeVersionArg . ' >/dev/null && ' . $command;
+    // Directories put in front of PATH after `nvm use`: the Corepack this task installs itself, and its shims.
+    $extraPath = [];
+    $runWithNvm = function (string $command) use ($nvmInit, $nodeVersionArg, &$extraPath): string {
+        $path = $extraPath === [] ? '' : 'export PATH=' . implode(':', $extraPath) . ':"$PATH" && ';
+        $fullCommand = $nvmInit . ' && nvm use ' . $nodeVersionArg . ' >/dev/null && ' . $path . $command;
         return 'bash -lc ' . escapeshellarg($fullCommand);
     };
 
@@ -570,13 +573,45 @@ task('lameco:build_assets', function (): void {
         runLocally('bash -lc ' . escapeshellarg($nvmInit . ' && nvm install ' . $nodeVersionArg));
     }
 
-    if (nodeSupportsCorepack($nodeVersion)) {
-        writeln('Enabling Corepack...');
-        runLocally($runWithNvm('corepack enable'));
+    // Resolve aliases such as lts/* or node to the concrete version nvm picked. The last line only: a login shell's
+    // profile can print before it.
+    $versionLines = preg_split('/\R/', trim(runLocally($runWithNvm('node --version')))) ?: [''];
+    $resolvedNodeVersion = trim((string) end($versionLines));
+    $supportsCorepack = nodeSupportsCorepack($resolvedNodeVersion);
+
+    if ($supportsCorepack) {
+        if (testLocally($runWithNvm('command -v corepack >/dev/null'))) {
+            writeln('Enabling Corepack...');
+            runLocally($runWithNvm('corepack enable'));
+        } else {
+            // Node 25 and later no longer bundle Corepack. The pinned version goes into a directory of its own, with
+            // its shims, in front of PATH for this build only: a global npm install would refuse to overwrite a pnpm
+            // or yarn that npm installed globally before (EEXIST), and would change the developer's Node install.
+            $version = (string) get('lameco_corepack_version');
+            if (preg_match('/^[0-9A-Za-z.+-]+$/', $version) !== 1) {
+                throw new \RuntimeException('lameco_corepack_version "' . $version . '" is not a version.');
+            }
+            $dir = '"$HOME/.cache/lameco-corepack/' . $version . '"';
+            if (! testLocally($runWithNvm('[ -x ' . $dir . '/node_modules/.bin/corepack ]'))) {
+                writeln('Corepack is not bundled with this Node.js version. Installing Corepack ' . $version . '...');
+                runLocally($runWithNvm('npm install --prefix ' . $dir . ' --no-save --no-audit --no-fund --no-package-lock ' . escapeshellarg('corepack@' . $version)));
+            }
+            writeln('Enabling Corepack...');
+            runLocally($runWithNvm('mkdir -p ' . $dir . '/shims && ' . $dir . '/node_modules/.bin/corepack enable --install-directory ' . $dir . '/shims'));
+            $extraPath = [$dir . '/shims', $dir . '/node_modules/.bin'];
+        }
     }
 
     $packageManager = resolvePackageManager();
     writeln('Using package manager: ' . $packageManager);
+
+    // Fail with a clear message instead of "command not found" halfway through the install.
+    if (! testLocally($runWithNvm('command -v ' . escapeshellarg($packageManager) . ' >/dev/null'))) {
+        throw new \RuntimeException(
+            $packageManager . ' is not available under Node.js ' . $resolvedNodeVersion
+            . ' (Corepack enabled: ' . ($supportsCorepack ? 'yes' : 'no') . ').'
+        );
+    }
 
     writeln('Installing dependencies...');
     runLocally($runWithNvm($packageManager . ' install'));
@@ -1249,11 +1284,16 @@ after('deploy:symlink', 'lameco:remove_stub_release');
 
 before('deploy', 'lameco:verify_deploy_branch');
 
+// Build right after the code is in the new release, before composer install and the migrations: the build runs on
+// the machine that runs `dep`, so a build that fails stops the deploy while the database is untouched. Built just
+// before the switch, a failed build left a migrated database under the previous release's code. The upload only
+// writes into the new release, which is not live yet.
+after('deploy:update_code', 'lameco:build_assets');
+after('lameco:build_assets', 'lameco:upload_assets');
+
 // before() puts a hook in front of the earlier ones, so registering this first makes the hold check the last step
 // before the switch, after database:migrate below and a project's own hooks.
 before('deploy:symlink', 'lameco:hold:recheck');
-before('deploy:symlink', 'lameco:build_assets');
-after('lameco:build_assets', 'lameco:upload_assets');
 
 // Restart right after the switch, before deploy:cleanup removes the previous release. Until the restart, php-fpm
 // workers (realpath cache, opcache) and queue workers still resolve paths into the previous release and write to it
