@@ -44,7 +44,7 @@ before "current_path is prepared before deploy:setup" lameco:prepare_current dep
 before "the hold is checked under the lock" deploy:lock lameco:hold:check
 before "the hold is checked before a release is created" lameco:hold:check deploy:release
 before "the journal learns the release under the lock" deploy:release lameco:journal:begin
-before "assets are built before the hold is checked again" lameco:upload_assets lameco:hold:recheck
+before "assets are uploaded before the hold is checked again" lameco:upload_assets lameco:hold:recheck
 before "the hold is checked again right before the switch" lameco:hold:recheck deploy:symlink
 before "the deploy is journaled after crontab:sync" crontab:sync lameco:journal:deploy
 
@@ -56,6 +56,10 @@ recipe_checks() { # recipe name
   tree="$("$dep" tree deploy 2>&1)"
   before "$1: the hold is checked again after composer install" deploy:vendors lameco:hold:recheck
   before "$1: the hold is checked again right before the switch" lameco:hold:recheck deploy:symlink
+  before "$1: assets are built before composer install" lameco:build_assets deploy:vendors
+  before "$1: the shared dirs are linked before the assets are built" deploy:shared lameco:build_assets
+  before "$1: the assets are built before they are uploaded" lameco:build_assets lameco:upload_assets
+  before "$1: the assets are uploaded after composer install" deploy:vendors lameco:upload_assets
 }
 cat > deploy.php << PHP
 <?php
@@ -65,12 +69,15 @@ require '$root/src/tasks.php';
 localhost('staging');
 PHP
 recipe_checks Craft
+before "Craft: assets are built before the migrations" lameco:build_assets craft:migrate/all
+before "Craft: assets are uploaded after the migrations" craft:migrate/all lameco:upload_assets
 
 rm craft
 mkdir -p bin src
 touch bin/console src/Kernel.php
 sed -i.bak 's#recipe/craftcms.php#recipe/symfony.php#' deploy.php
 recipe_checks Symfony
+before "Symfony: assets are uploaded after the migrations" database:migrate lameco:upload_assets
 
 rm -r bin src
 touch artisan

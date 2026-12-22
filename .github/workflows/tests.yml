@@ -45,11 +45,17 @@ jobs:
       - name: verify_deploy_branch end-to-end
         run: bash tests/e2e/verify-deploy-branch.sh
 
+      - name: build_assets end-to-end
+        run: bash tests/e2e/build-assets.sh
+
       - name: prepare_current end-to-end
         run: bash tests/e2e/prepare-current.sh
 
       - name: Task order end-to-end
         run: bash tests/e2e/task-order.sh
+
+      - name: Build and upload order end-to-end
+        run: bash tests/e2e/deploy-order.sh
 
       - name: Journal, rollback and hold end-to-end
         run: bash tests/e2e/rollback.sh
