@@ -57,5 +57,8 @@ jobs:
       - name: Build and upload order end-to-end
         run: bash tests/e2e/deploy-order.sh
 
+      - name: clear_manifest_cache end-to-end
+        run: bash tests/e2e/clear-manifest-cache.sh
+
       - name: Journal, rollback and hold end-to-end
         run: bash tests/e2e/rollback.sh
