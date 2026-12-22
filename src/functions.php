@@ -167,16 +167,40 @@ function resolveSshIdentityFile(\Deployer\Host\Host $host): ?string
 }
 
 /**
+ * The Node.js version in the contents of an `.nvmrc`: its first line that is not empty and not a comment.
+ *
+ * nvm allows comment lines (`# ...`); the whole file would not be a version `nvm use` accepts.
+ *
+ * @param string $contents Contents of `.nvmrc`.
+ * @return string The version, or '' when the file holds none.
+ */
+function nvmrcVersion(string $contents): string
+{
+    foreach (preg_split('/\R/', $contents) ?: [] as $line) {
+        $line = trim($line);
+        if ($line !== '' && ! str_starts_with($line, '#')) {
+            return $line;
+        }
+    }
+
+    return '';
+}
+
+/**
  * Determine if the given Node.js version supports Corepack.
  *
- * @param string $versionString Node.js version string (e.g. "v16.13.0").
+ * Accepts what `.nvmrc` may hold for nvm: with or without the leading "v", and a bare major or
+ * major.minor ("v16.13.0", "26.13.1", "24", "v24.1"). An alias such as "lts/*" or "node" has no number
+ * and returns false.
+ *
+ * @param string $versionString Node.js version string (e.g. "v16.13.0" or "26.13.1").
  * @return bool True if Corepack is supported, false otherwise.
  */
 function nodeSupportsCorepack(string $versionString): bool
 {
-    if (preg_match('/v(\d+)\.(\d+)\.(\d+)/', $versionString, $m)) {
+    if (preg_match('/^v?(\d+)(?:\.(\d+))?(?:\.\d+)?$/', trim($versionString), $m)) {
         $major = (int) $m[1];
-        $minor = (int) $m[2];
+        $minor = (int) ($m[2] ?? 0);
         // Corepack from 14.19+, 16.9+, or >16
         return ($major === 14 && $minor >= 19) ||
             ($major === 16 && $minor >= 9) ||
@@ -572,6 +596,12 @@ function rawOption(string $name): string
  * that blocks (a FIFO, a hung mount) holds the deploy for Deployer's default 300 seconds per command.
  */
 const SIDE_IO_TIMEOUT = 15;
+
+/**
+ * Seconds one Craft command of lameco:clear_manifest_cache may take: the task runs while the deploy lock is held, and
+ * without this a command that hangs holds the deploy for Deployer's default 300 seconds per command.
+ */
+const MANIFEST_CACHE_TIMEOUT = 60;
 
 /**
  * Append one line to {{deploy_path}}/.dep/journal; false when that path exists but is no regular file (then nothing

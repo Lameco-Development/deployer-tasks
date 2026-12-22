@@ -160,13 +160,15 @@ The task will prompt to select the sync scope, source, and destination from `loc
 
 Builds local assets.
 
-- Loads Node.js version from `.nvmrc`.
+- Loads Node.js version from `.nvmrc` (its first line that is not empty or a `#` comment).
 - Installs the correct Node.js version using nvm if not already installed.
 - Loads nvm in a non-interactive bash shell and runs each command with `nvm use`, so manual `nvm use` is not required.
-- Enables Corepack if supported by Node.js version (Node 14.19+, 16.9+, or >16).
-- Installs dependencies with yarn.
-- Builds assets with yarn.
-- Appends any flags set in `lameco_assets_build_flags` to the yarn build command.
+- Enables Corepack if supported by the Node.js version nvm resolved (Node 14.19+, 16.9+, or >16; aliases such as `lts/*` are resolved first). When that Node.js does not bundle Corepack (Node 25 and later), installs the version pinned in `lameco_corepack_version` into `~/.cache/lameco-corepack/<version>` (once) and puts it and its shims in front of `PATH` for this build only; the global Node install is left alone. Corepack 0.36.0 (the version the shared CI workflows pin) declares Node `^22.22.2 || ^24.15.0 || >=26.0.0`, so on Node 25 npm warns.
+- Fails with a clear message when the package manager is not available.
+- Runs right after `deploy:prepare` (so after `deploy:shared`), before `deploy:vendors` and any migrations, so a failed build leaves the database untouched. The upload (`lameco:upload_assets`) stays right before the switch, after the migrations and before `lameco:hold:recheck`, because a shared public dir such as `web/assets` is already live; when the hold check refuses the switch, that shared dir already holds the new assets.
+- `dep deploy --start-from <step>` with a step after `deploy:prepare` skips the build but still uploads, so whatever the local build dir holds goes live: build locally first, or start from `deploy:prepare` or earlier.
+- Installs dependencies and builds assets with the package manager from `packageManager` in `package.json` (yarn, pnpm or npm; yarn without a pin).
+- Appends any flags set in `lameco_assets_build_flags` to the build command (after `--` for npm).
 
 ---
 
@@ -200,6 +202,26 @@ Restarts supervisor.
 - Skips if `lameco_restart_supervisor` is false.
 - Draait direct na `deploy:symlink`, vóór `deploy:cleanup`, om dezelfde reden als `lameco:restart_php`: de
   queue-workers draaien tot de herstart vanuit de vorige release.
+
+---
+
+### lameco:clear_manifest_cache
+
+Clears the cached asset manifest of a Craft CMS release after the switch, with the caches rendered from it.
+
+- Asks `craft clear-caches` which caches exist, so only installed and enabled plugins count. Then, in this order:
+  1. `craft clear-caches/vite-file-cache` (craft-vite) and/or `craft clear-caches/twigpack-manifest-cache` (craft-twigpack).
+  2. `craft invalidate-tags/template`: the template caches (`{% cache %}`). Sites keep the 404 page in one, and Blitz does not cache 404s.
+  3. `craft blitz/cache/clear`, when Blitz is installed.
+- Does nothing on non-Craft projects and on projects without either manifest cache.
+- Skips with a warning when there is a manifest cache to clear but PHP-FPM is not restarted on the host (`lameco:restart_php` disabled or not selected for the host, `lameco_restart_php` false, or no `lameco_php_config`): workers of the previous release could fill the cache again. The check reads the configuration, not whether PHP-FPM really restarted in this run: with `--start-from`, or in a project that replaces the task with a reload, the clear still runs. A `craft queue/run` started by cron before the switch can also still be on the previous release.
+- Runs after `deploy:symlink`, after `lameco:restart_php` and `lameco:restart_supervisor`, before `deploy:unlock`. The order of tasks hooked after `deploy:symlink` follows the order of registration: a project hook that reloads PHP-FPM or resets OPcache itself, registered in its `deploy.php`, runs after this task, not before it. Between the switch and the restart, a PHP-FPM worker of the previous release can cache that release's manifest under the key the new release reads (the manifest path through `current`); pages then reference asset files that no longer exist.
+- It narrows that window, it does not close it: a request that read the stale manifest before the clear and ends after the Blitz clear still stores a stale page. The real fix is in the project, a cache key per release: `manifestPath` on `@root` instead of `@webroot`, or a release-specific `cacheKeySuffix` in `config/vite.php`.
+- Cost per deploy: lock time, a few Craft console commands (the list, one clear per manifest cache, the template-cache invalidation and the Blitz clear), each with a timeout of 60 seconds. It empties little that was not empty already: the deploy clears Craft's data cache, and with it every `{% cache %}` fragment, right before `deploy:publish` (`craft:clear-caches/all` in Deployer's `craftcms` recipe, `craft:clear-caches/data` in the starter kit's `deploy.php`), and in the starter kit's layout Blitz stores its pages inside the release (`web/cache/blitz`), so a new release starts without any. Only where Blitz stores its pages outside the release, on a project whose deploy does not clear Blitz itself, does this task empty a filled page cache.
+- The commands' output stays on the server, as in `lameco:rollback`: only the cache lines of the list (`- <id>  <label>`) come back to Deployer. A clear that Craft itself reports as failed while exiting 0 (`Error clearing cache …` on stderr) counts as failed.
+- A clear counted as done is not proof that the entry is gone: the clears invalidate a cache tag, and a cache that cannot write the new tag value (a full disk, a `FileCache` directory the deploy user cannot write) only logs a warning in Craft's log. When pages still reference missing assets after a deploy, check that log.
+- Never fails the deploy, because the release is already live. A failure is a warning that names the commands that failed and the ones that were done. When the list cannot be read (Craft does not boot, or the output is not the list), nothing is cleared. When a manifest clear fails, the template caches and Blitz are left alone: with a manifest that may still be stale they would only fill up with stale pages again. With a clean manifest the template caches and Blitz are each cleared and reported on their own.
+- To turn it off, for example on a project that reads the manifest from `@root`, add to the project's `deploy.php`: `task('lameco:clear_manifest_cache')->disable();`
 
 ---
 
@@ -310,6 +332,7 @@ A rollback ignores the hold and leaves it in place.
 - `lameco_assets_dirs`: Asset directories to upload (default: `['{{lameco_public_dir}}/dist']`)
 - `lameco_assets_files`: Asset files to upload (default: `[]`)
 - `lameco_assets_build_flags`: Extra flags to append to the yarn build command (default: `[]`)
+- `lameco_corepack_version`: Corepack version installed when the build's Node.js does not bundle it (default: `0.36.0`, the version the shared CI workflows pin)
 - `lameco_restart_php`: Enable/disable PHP-FPM restart (default: true)
 - `lameco_php_config`: PHP-FPM systemd service name (default: `php-fpm-{{http_user}}.service`)
 - `lameco_restart_supervisor`: Enable/disable supervisor restart (default: true)
@@ -324,9 +347,10 @@ A rollback ignores the hold and leaves it in place.
 - `lameco:prepare_current` runs before `deploy:setup`
 - `lameco:remove_stub_release` runs after `deploy:symlink`
 - `lameco:db_download`, `lameco:db_credentials`, `lameco:download`, and `lameco:upload` depend on `lameco:load`
-- `lameco:build_assets` runs before `deploy:symlink`
-- `lameco:upload_assets` runs after `lameco:build_assets`
+- `lameco:build_assets` runs after `deploy:prepare` (after `deploy:shared`), before `deploy:vendors` and the migrations
+- `lameco:upload_assets` runs before `deploy:symlink`, after the migrations, before `lameco:hold:recheck`
 - `lameco:restart_php` and `lameco:restart_supervisor` run after `deploy:symlink`, before `deploy:cleanup`
+- `lameco:clear_manifest_cache` runs after `deploy:symlink`, after the restarts and before `deploy:unlock`
 - `crontab:sync` and `lameco:update_htpasswd` run after `deploy:success`
 - `lameco:hold:check` runs after `deploy:lock`, `lameco:hold:recheck` last before `deploy:symlink`, and `lameco:hold:unlock_refused` after `deploy:failed`
 - `lameco:mark_unpublished_bad` runs first after `deploy:failed`
