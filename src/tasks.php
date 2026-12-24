@@ -985,6 +985,28 @@ task('lameco:warn_webroot_formie_uploads', function (): void {
     }
 })->once();
 
+desc('Remove releases that Capistrano left behind on staging');
+task('lameco:cleanup_capistrano_releases', function (): void {
+    if (! isStaging()) {
+        return;
+    }
+
+    // Read here instead of through releases_log, which Deployer caches and cuts off at 300 lines.
+    $directories = run('cd {{deploy_path}} && if [ -d releases ]; then ls -1 releases; fi');
+    $releasesLog = run('cd {{deploy_path}} && if [ -f .dep/releases_log ]; then cat .dep/releases_log; fi');
+
+    foreach (capistranoReleases(explode("\n", $directories), $releasesLog) as $release) {
+        $path = escapeshellarg('releases/' . $release);
+        // Kept while {{current_path}} still resolves to it, or to nothing.
+        if (! test('cd {{deploy_path}} && [ -e {{current_path}} ] && ! [ {{current_path}} -ef ' . $path . ' ]')) {
+            continue;
+        }
+
+        run('cd {{deploy_path}} && rm -rf ' . $path);
+        writeln('Removed old Capistrano release ' . $release . '.');
+    }
+});
+
 before('deploy:setup', 'lameco:prepare_current');
 after('deploy:symlink', 'lameco:remove_stub_release');
 
@@ -999,6 +1021,8 @@ after('lameco:build_assets', 'lameco:upload_assets');
 // empty". A failed cleanup also skipped the restart, leaving the new release behind stale caches.
 after('deploy:symlink', 'lameco:restart_php');
 after('deploy:symlink', 'lameco:restart_supervisor');
+
+after('deploy:cleanup', 'lameco:cleanup_capistrano_releases');
 
 before('crontab:sync', 'lameco:ensure_cron_lock_dir');
 after('deploy:success', 'crontab:sync');

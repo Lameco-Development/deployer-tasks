@@ -259,6 +259,18 @@ Ruimt de stub-release van `lameco:prepare_current` op.
 
 ---
 
+### lameco:cleanup_capistrano_releases
+
+Verwijdert op staging de releases die Capistrano heeft achtergelaten.
+
+- Draait na `deploy:cleanup`. Deployer ruimt alleen releases op die in zijn eigen `.dep/releases_log` staan, dus na de
+  overstap van Capistrano naar Deployer blijven de oude releases anders altijd staan.
+- Verwijdert alleen mappen onder `releases/` met een naam van 14 cijfers (de tijdstempel van Capistrano) die niet in
+  `.dep/releases_log` staan. De release waar `{{current_path}}` naar wijst blijft altijd staan.
+- Doet niets op productie, en niets zolang `.dep/releases_log` leeg is of ontbreekt.
+
+---
+
 ### lameco:warn_webroot_formie_uploads
 
 Warns that a Craft CMS project still stores Formie uploads in the webroot.
@@ -282,6 +294,7 @@ Warns that a Craft CMS project still stores Formie uploads in the webroot.
 - `lameco_php_config`: PHP-FPM systemd service name (default: `php-fpm-{{http_user}}.service`)
 - `lameco_restart_supervisor`: Enable/disable supervisor restart (default: true)
 - `lameco_supervisor_configs`: Supervisor config files (default: `[get('http_user') . '.conf']`)
+- `lameco_composer_cache`: Composer-cache gebruiken bij `deploy:vendors` (standaard: uit op staging, aan op productie). Elk stagingproject heeft een eigen serveraccount en dus een eigen cache, die met elke update groeit. Zet een project zelf `composer_options`, dan geldt die waarde en werkt deze instelling niet
 - `lameco_stub_release`: Map onder `releases/` voor de stub-release van `lameco:prepare_current` (standaard: `stub`)
 - `http_user`: User running PHP-FPM or supervisor
 
@@ -291,6 +304,7 @@ Warns that a Craft CMS project still stores Formie uploads in the webroot.
 - `lameco:verify_deploy_branch` runs before `deploy`
 - `lameco:prepare_current` runs before `deploy:setup`
 - `lameco:remove_stub_release` runs after `deploy:symlink`
+- `lameco:cleanup_capistrano_releases` runs after `deploy:cleanup`
 - `lameco:db_download`, `lameco:db_credentials`, `lameco:download`, and `lameco:upload` depend on `lameco:load`
 - `lameco:build_assets` runs before `deploy:symlink`
 - `lameco:upload_assets` runs after `lameco:build_assets`

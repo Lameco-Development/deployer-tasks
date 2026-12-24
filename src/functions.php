@@ -317,6 +317,38 @@ function hostIsStaging(\Deployer\Host\Host $host): bool
 }
 
 /**
+ * Select the release directories that a previous deploy tool (Capistrano) left behind.
+ *
+ * Capistrano names a release after its 14-digit UTC timestamp. Deployer only cleans up releases from its own
+ * releases_log, so these stay on the server forever once a project has moved to Deployer.
+ *
+ * @param string[] $directories Directory names under releases/.
+ * @param string $releasesLog Contents of .dep/releases_log: one JSON object per line.
+ * @return string[] Directory names that Deployer did not create; empty when the log names no release at all.
+ */
+function capistranoReleases(array $directories, string $releasesLog): array
+{
+    $logged = [];
+    foreach (explode("\n", $releasesLog) as $line) {
+        $entry = json_decode($line, true);
+        if (is_array($entry) && isset($entry['release_name'])) {
+            $logged[] = (string) $entry['release_name'];
+        }
+    }
+
+    // Without a readable log there is no telling which releases are Deployer's.
+    if ($logged === []) {
+        return [];
+    }
+
+    return array_values(array_filter(
+        $directories,
+        static fn (string $directory): bool => preg_match('/^\d{14}$/D', $directory) === 1
+            && ! in_array($directory, $logged, true),
+    ));
+}
+
+/**
  * Run a command locally with no timeout, compatible with Deployer 7 and 8.
  *
  * Deployer 7's runLocally() accepts an options array as its 2nd positional
