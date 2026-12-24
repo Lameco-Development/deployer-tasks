@@ -14,6 +14,15 @@ set('keep_releases', fn () => isStaging()
     ? get('lameco_keep_releases_staging')
     : get('lameco_keep_releases_default'));
 
+// Every staging project has its own server account and so its own Composer cache, which grows with each update.
+// Set to true to keep the cache on staging.
+set('lameco_composer_cache', fn () => ! isStaging());
+
+$composerOptions = get('composer_options');
+set('composer_options', fn () => get('lameco_composer_cache')
+    ? $composerOptions
+    : $composerOptions . ' --no-cache');
+
 $sharedDirs = get('shared_dirs');
 set('shared_dirs', function () use ($sharedDirs) {
     $dirs = $sharedDirs;
