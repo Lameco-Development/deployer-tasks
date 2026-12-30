@@ -259,6 +259,16 @@ Ruimt de stub-release van `lameco:prepare_current` op.
 
 ---
 
+### lameco:project_tmpdir
+
+Sets `TMPDIR` to `{{deploy_path}}/tmp` for the remote commands from `deploy:vendors` on, and creates that directory.
+
+- Projects that share a server share `/tmp`. cweagans/composer-patches 2 writes to a fixed path there, so `composer install` fails with "Permission denied" for every project but the first.
+- A `TMPDIR` the project sets in `env` wins.
+- To turn it off: `task('lameco:project_tmpdir')->disable();`
+
+---
+
 ### Journal, rollback and production hold
 
 Three small pieces for when a deploy turns out bad, the same for every project type (Craft CMS, Symfony, Kunstmaan, Laravel). None of them decides whether going back is safe: CI and the staging check come before `main`, and the human running a rollback decides.
@@ -323,6 +333,7 @@ A rollback ignores the hold and leaves it in place.
 - `lameco:verify_deploy_branch` runs before `deploy`
 - `lameco:prepare_current` runs before `deploy:setup`
 - `lameco:remove_stub_release` runs after `deploy:symlink`
+- `lameco:project_tmpdir` runs before `deploy:vendors`
 - `lameco:db_download`, `lameco:db_credentials`, `lameco:download`, and `lameco:upload` depend on `lameco:load`
 - `lameco:build_assets` runs before `deploy:symlink`
 - `lameco:upload_assets` runs after `lameco:build_assets`
