@@ -24,8 +24,11 @@ mkdir -p "$tmp/bin" "$tmp/local-tmp" "$tmp/app" "$tmp"/hosts/{home,path,own}
 printf '#!/usr/bin/env bash\nunset TMPDIR\nexport HOME="%s/hosts/${@: -2:1}"\nexec bash -c "${@: -1}"\n' "$tmp" > "$tmp/bin/ssh"
 printf '#!/usr/bin/env bash\necho "${TMPDIR-unset}" >> "$HOME/composer.log"\n[ -d "${TMPDIR-}" ]\n' > "$tmp/bin/composer"
 printf '#!/usr/bin/env bash\necho "$TMPDIR" > "%s/yarn.log"\n' "$tmp" > "$tmp/bin/yarn"
+# The build asks Node for its version and may enable its Corepack: never those of this machine.
+printf '#!/usr/bin/env bash\necho v14.0.0\n' > "$tmp/bin/node"
+printf '#!/usr/bin/env bash\n' > "$tmp/bin/corepack"
 chmod +x "$tmp/bin/"*
-# The build runs in a login shell, which can reorder PATH; this puts the fake yarn in front again.
+# The build runs in a login shell, which can reorder PATH; this puts the fakes in front again.
 printf 'nvm() { :; }\nexport PATH="%s/bin:$PATH"\n' "$tmp" > "$tmp/nvm.sh"
 export PATH="$tmp/bin:$PATH" NVM_DIR="$tmp" TMPDIR="$tmp/local-tmp"
 
