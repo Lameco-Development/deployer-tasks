@@ -205,6 +205,18 @@ Restarts supervisor.
 
 ---
 
+### lameco:clear_craft_caches
+
+Clears the data caches (`craft clear-caches/data`) and, when Blitz is installed, its pages (`craft blitz/cache/clear`) of a Craft CMS project.
+
+- Runs after `lameco:restart_php` and `lameco:restart_supervisor`. The Craft recipe clears the data caches before `deploy:publish`; until the restarts, workers of the previous release fill them again with its asset names.
+- Extra protection, not a guarantee: a request that read an old entry before the clear can still store it afterwards. It needs `lameco:restart_php` and `lameco:restart_supervisor` to be active; without them old workers fill the caches again.
+- The release is already live, so a command that exits with an error is only a warning. Craft can also report a failed clear and exit 0; that gives no warning.
+- A hook that warms pages belongs after `lameco:clear_craft_caches`: after `lameco:restart_php` it runs before this clear.
+- Also read the asset manifest from the release itself, in `config/vite.php`: `'manifestPath' => '@root/web/dist/.vite/manifest.json'` (and `criticalPath` likewise). For a project that has this, the task still clears the `{% cache %}` fragments, such as a cached 404 page, that the previous release stored between the recipe's clear and the restart.
+
+---
+
 ### crontab:sync
 
 Synchronizes crontab jobs for the project.
@@ -341,6 +353,7 @@ A rollback ignores the hold and leaves it in place.
 - `lameco:build_assets` runs after `deploy:prepare`, before `deploy:vendors` and the migrations
 - `lameco:upload_assets` runs before `deploy:symlink`, after the migrations, before `lameco:hold:recheck`
 - `lameco:restart_php` and `lameco:restart_supervisor` run after `deploy:symlink`, before `deploy:cleanup`
+- `lameco:clear_craft_caches` runs after those restarts, before `deploy:cleanup`
 - `crontab:sync` and `lameco:update_htpasswd` run after `deploy:success`
 - `lameco:hold:check` runs after `deploy:lock`, `lameco:hold:recheck` last before `deploy:symlink`, and `lameco:hold:unlock_refused` after `deploy:failed`
 - `lameco:mark_unpublished_bad` runs first after `deploy:failed`

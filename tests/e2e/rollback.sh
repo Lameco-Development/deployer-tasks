@@ -74,7 +74,8 @@ case "\$*" in
     fi
     if [ "\$mode" = fail ]; then echo "Migration failed. The rest of the migrations are canceled."; exit 1; fi
     echo "No new migrations found." ;;
-  *clear*) echo "aftercare-output-marker" >&2 ;;
+  *clear*) echo "aftercare-output-marker" >&2
+    case "\$*" in *clear-caches/data*) if [ -f "$dir/fail-clear" ]; then exit 1; fi ;; esac ;;
   *artisan\ --version*) echo "Laravel Framework 11.0.0" ;;
   *console\ --version*) echo "Symfony 7.2.0 (env: prod, debug: false)" ;;
 esac
@@ -90,7 +91,8 @@ SH
   # The repository that deploy:update_code archives, with the file each recipe and the type detection look for.
   git init -q "$dir/repo"
   case "$type" in
-    craftcms) recipe=craftcms; touch "$dir/repo/craft" "$dir/app/craft" ;;
+    craftcms) recipe=craftcms; touch "$dir/repo/craft" "$dir/app/craft"
+      mkdir -p "$dir/repo/vendor/putyourlightson/craft-blitz"; touch "$dir/repo/vendor/putyourlightson/craft-blitz/composer.json" ;;
     symfony|kunstmaan) recipe=symfony; mkdir -p "$dir/repo/bin" "$dir/app/bin" "$dir/app/src"
       touch "$dir/repo/bin/console" "$dir/app/bin/console" "$dir/app/src/Kernel.php"
       if [ "$type" = kunstmaan ]; then printf '{"require":{"kunstmaan/admin-bundle":"^7.0"}}' > "$dir/app/composer.json"; fi ;;
@@ -140,6 +142,9 @@ common_cases() { # craftcms|symfony|kunstmaan|laravel, deploy_path style, afterc
   assert "$type: release 2 is journaled" "$(last_field release)" = 2
   assert "$type: release 2 is journaled as a success" "$(last_field status)" = success
   assert "$type: release 2 is journaled as published" "$(last_field published)" = true
+  if [ "$type" != craftcms ]; then
+    assert "$type: a deploy runs no Craft command" -z "$(grep -F 'current/craft ' "$dir/php.log")"
+  fi
 
   rm -f "$dir/php.log" "$dir/services.log" "$dir/order.log"
   check "$type: rollback warns that it only restores code" pass "only restores code" "$dep" lameco:rollback production -vvv
@@ -172,7 +177,11 @@ common_cases craftcms absolute "craft clear-caches/compiled-templates" restart-f
 assert "craftcms: aftercare cleared the data caches" -n "$(grep -F 'clear-caches/data' "$dir/php.log")"
 
 # --- Craft (current is release 1, release 2 is BAD_RELEASE).
+rm -f "$dir/order.log"
 check "release 3 deploys" pass "successfully deployed" "$dep" deploy production
+# Before the restarts, PHP-FPM and queue workers of the previous release would fill the caches again.
+assert "a deploy restarts PHP-FPM and supervisor, then clears the data caches, then Blitz" \
+  "$(grep -oE 'systemctl restart|supervisorctl|clear-caches/data|blitz/cache/clear' "$dir/order.log" | tr '\n' ' ')" = "systemctl restart supervisorctl clear-caches/data blitz/cache/clear "
 migrate_mode fail
 check "release 4 fails in its migration step" stop "deploy:failed" "$dep" deploy production
 assert "release 4 is journaled as failed" "$(last_field status)" = failed
@@ -265,6 +274,14 @@ if [ "$(id -u)" != 0 ]; then
   chmod 644 "$host/shared/.dep/production-hold"
 fi
 check "the unreadable hold is cleared" pass "Production hold cleared" "$dep" lameco:hold:clear production
+
+# The release is live when the caches are cleared: a Craft command that fails is a warning, and Blitz is still cleared.
+rm -f "$dir/php.log"
+touch "$dir/fail-clear"
+check "a deploy whose cache clear fails still succeeds" pass "successfully deployed" "$dep" deploy production
+rm -f "$dir/fail-clear"
+assert "it warns which command failed" -n "$(grep -F 'craft clear-caches/data failed (RunException, exit code 1)' "$tmp/last-output.log")"
+assert "it still clears Blitz" -n "$(grep -F 'blitz/cache/clear' "$dir/php.log")"
 
 # The rollback skips releases that never went live: A live, B fails before its switch, H is stopped by the hold,
 # C goes live and turns out bad; the rollback lands on A.
