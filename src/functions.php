@@ -677,6 +677,26 @@ function holdRefusal(): ?string
 }
 
 /**
+ * The Craft caches that hold asset names of a release, as a command per name, in the order they must run: Blitz stores
+ * pages made from the data cache. Their output goes nowhere: -v and --log would show it.
+ *
+ * @return array<string, \Closure(): void>
+ */
+function craftCacheSteps(): array
+{
+    return [
+        'craft clear-caches/data' => function (): void {
+            run('{{bin/php}} {{current_path}}/craft clear-caches/data --interactive=0 >/dev/null 2>&1');
+        },
+        'craft blitz/cache/clear' => function (): void {
+            if (test('[ -d {{current_path}}/vendor/putyourlightson/craft-blitz ]')) {
+                run('{{bin/php}} {{current_path}}/craft blitz/cache/clear --interactive=0 >/dev/null 2>&1');
+            }
+        },
+    ];
+}
+
+/**
  * Run a task with its before() and after() hooks on the current host, as `dep <task>` would: invoke() runs the task
  * alone, and it ignores a task's `->disable()` and host selection (`->select()`), which Deployer's own planning
  * applies.

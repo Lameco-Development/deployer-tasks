@@ -203,6 +203,16 @@ Restarts supervisor.
 
 ---
 
+### lameco:clear_craft_caches
+
+Clears the data caches (`craft clear-caches/data`) and, when Blitz is installed, its pages (`craft blitz/cache/clear`) of a Craft CMS project.
+
+- Runs after `lameco:restart_php` and `lameco:restart_supervisor`. The Craft recipe clears the data caches before `deploy:publish`; until the restarts, workers of the previous release fill them again with its asset names.
+- A command that fails is a warning: the release is already live.
+- Also read the asset manifest from the release itself, in `config/vite.php`: `'manifestPath' => '@root/web/dist/.vite/manifest.json'` (and `criticalPath` likewise). For a project that has this, the task still clears the `{% cache %}` fragments, such as a cached 404 page, that the previous release stored between the recipe's clear and the restart.
+
+---
+
 ### crontab:sync
 
 Synchronizes crontab jobs for the project.
@@ -338,6 +348,7 @@ A rollback ignores the hold and leaves it in place.
 - `lameco:build_assets` runs before `deploy:symlink`
 - `lameco:upload_assets` runs after `lameco:build_assets`
 - `lameco:restart_php` and `lameco:restart_supervisor` run after `deploy:symlink`, before `deploy:cleanup`
+- `lameco:clear_craft_caches` runs after those restarts, before `deploy:cleanup`
 - `crontab:sync` and `lameco:update_htpasswd` run after `deploy:success`
 - `lameco:hold:check` runs after `deploy:lock`, `lameco:hold:recheck` last before `deploy:symlink`, and `lameco:hold:unlock_refused` after `deploy:failed`
 - `lameco:mark_unpublished_bad` runs first after `deploy:failed`

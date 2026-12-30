@@ -693,6 +693,22 @@ task('lameco:restart_supervisor', function (): void {
     }
 });
 
+desc('Clear the data caches and Blitz after the restarts (Craft CMS)');
+task('lameco:clear_craft_caches', function (): void {
+    if (get('lameco_project_type') !== 'craftcms') {
+        return;
+    }
+
+    foreach (craftCacheSteps() as $name => $step) {
+        try {
+            $step();
+        } catch (\Throwable $exception) {
+            // The release is live already: a warning, not a failed deploy.
+            rawWarning('lameco:clear_craft_caches: ' . $name . ' failed (' . failureSummary($exception) . '). Pages may still use the asset names of the previous release.');
+        }
+    }
+});
+
 // Update .htpasswd for staging environments.
 desc('Update .htpasswd for staging environments');
 task('lameco:update_htpasswd', function (): void {
@@ -1201,13 +1217,7 @@ task('lameco:rollback', function (): void {
                 // compiled and data cached by that release must not outlive it.
                 $steps = $restarts + [
                     'craft clear-caches/compiled-templates' => fn () => run('{{bin/php}} {{current_path}}/craft clear-caches/compiled-templates --interactive=0' . $quiet),
-                    'craft clear-caches/data' => fn () => run('{{bin/php}} {{current_path}}/craft clear-caches/data --interactive=0' . $quiet),
-                    'craft blitz/cache/clear' => function () use ($quiet): void {
-                        if (test('[ -d {{current_path}}/vendor/putyourlightson/craft-blitz ]')) {
-                            run('{{bin/php}} {{current_path}}/craft blitz/cache/clear --interactive=0' . $quiet);
-                        }
-                    },
-                ];
+                ] + craftCacheSteps();
                 break;
             case 'symfony':
             case 'kunstmaan':
@@ -1273,6 +1283,8 @@ after('lameco:build_assets', 'lameco:upload_assets');
 // empty". A failed cleanup also skipped the restart, leaving the new release behind stale caches.
 after('deploy:symlink', 'lameco:restart_php');
 after('deploy:symlink', 'lameco:restart_supervisor');
+// After both restarts: until then PHP-FPM and queue workers of the previous release fill the shared caches again.
+after('deploy:symlink', 'lameco:clear_craft_caches');
 
 before('crontab:sync', 'lameco:ensure_cron_lock_dir');
 after('deploy:success', 'crontab:sync');
