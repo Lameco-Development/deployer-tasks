@@ -606,10 +606,15 @@ task('lameco:build_assets', function (): void {
                 throw new \RuntimeException('lameco_corepack_version "' . $version . '" is not a version.');
             }
             $dir = '"$HOME/.cache/lameco-corepack/' . $version . '"';
-            if (! $check($runWithNvm('[ -x ' . $dir . '/node_modules/.bin/corepack ]'))) {
+            // Run it: an install that was cut off can leave the file without a working Corepack.
+            $corepackVersion = $runWithNvm($dir . '/node_modules/.bin/corepack --version');
+            if (! $check($corepackVersion)) {
                 writeln('Corepack is not bundled with this Node.js version. Installing Corepack ' . $version . '...');
                 // The engine check of an npm config with engine-strict would refuse Corepack on Node 25.
                 runLocally($runWithNvm('npm install --no-engine-strict --prefix ' . $dir . ' --no-save --no-audit --no-fund --no-package-lock ' . escapeshellarg('corepack@' . $version)));
+                if (! $check($corepackVersion)) {
+                    throw new \RuntimeException('Corepack ' . $version . ' does not run after its install in ~/.cache/lameco-corepack/' . $version . '. Remove that directory and build again.');
+                }
             }
             writeln('Enabling Corepack...');
             runLocally($runWithNvm('mkdir -p ' . $dir . '/shims && ' . $dir . '/node_modules/.bin/corepack enable --install-directory ' . $dir . '/shims'));

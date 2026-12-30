@@ -31,7 +31,7 @@ nvm() {
   esac
 }
 NVM
-export TMP_MODE="$tmp/mode" STUB_NODE="$tmp/node"
+export TMP_MODE="$tmp/mode" STUB_NODE="$tmp/node" TMP_BROKEN_NPM="$tmp/broken-npm"
 
 cat > "$tmp/node/bin/node" << 'S'
 #!/usr/bin/env bash
@@ -41,6 +41,7 @@ S
 cat > "$tmp/node/bin/npm" << 'S'
 #!/usr/bin/env bash
 echo "npm $*" >> "$LOG"
+[ -e "$TMP_BROKEN_NPM" ] && exit 0
 prefix=""; while [ $# -gt 0 ]; do [ "$1" = "--prefix" ] && prefix="$2"; shift; done
 [ -n "$prefix" ] || exit 0
 mkdir -p "$prefix/node_modules/.bin"
@@ -116,6 +117,15 @@ not_logged "the global pnpm is not used" "^global-pnpm"
 printf '' > "$TMP_MODE"; rm -f "$LOG"
 check "a second build reuses the installed Corepack" pass "Building assets"
 not_logged "no second install" "^npm install"
+
+# A damaged one is installed again; when that does not help, the error names the directory to look at.
+own_corepack="$HOME/.cache/lameco-corepack/0.36.0/node_modules/.bin/corepack"
+printf '#!/usr/bin/env bash\nexit 1\n' > "$own_corepack"; rm -f "$LOG"
+check "a damaged Corepack is installed again" pass "Building assets"
+logged "the reinstall ran" "^npm install "
+printf '#!/usr/bin/env bash\nexit 1\n' > "$own_corepack"; touch "$TMP_BROKEN_NPM"
+check "a Corepack that stays damaged stops the build and names its directory" fail "~/.cache/lameco-corepack/0.36.0"
+rm -f "$TMP_BROKEN_NPM"
 
 # A login profile that prints: the checks still see the installed Node, its Corepack and the package manager.
 echo 'echo welcome' >> "$HOME/.bash_profile"
