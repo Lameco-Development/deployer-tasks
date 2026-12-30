@@ -142,6 +142,9 @@ common_cases() { # craftcms|symfony|kunstmaan|laravel, deploy_path style, afterc
   assert "$type: release 2 is journaled" "$(last_field release)" = 2
   assert "$type: release 2 is journaled as a success" "$(last_field status)" = success
   assert "$type: release 2 is journaled as published" "$(last_field published)" = true
+  if [ "$type" != craftcms ]; then
+    assert "$type: a deploy runs no Craft command" -z "$(grep -F 'current/craft ' "$dir/php.log")"
+  fi
 
   rm -f "$dir/php.log" "$dir/services.log" "$dir/order.log"
   check "$type: rollback warns that it only restores code" pass "only restores code" "$dep" lameco:rollback production -vvv
