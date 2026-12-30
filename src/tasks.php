@@ -591,7 +591,8 @@ task('lameco:build_assets', function (): void {
     $supportsCorepack = nodeSupportsCorepack($resolvedNodeVersion);
 
     if ($supportsCorepack) {
-        if (testLocally($runWithNvm('command -v corepack >/dev/null'))) {
+        // Next to the active node, not anywhere on PATH: a Corepack of another Node (Homebrew's) would put its shims there.
+        if (testLocally($runWithNvm('[ -x "$(dirname "$(command -v node)")/corepack" ]'))) {
             writeln('Enabling Corepack...');
             runLocally($runWithNvm('corepack enable'));
         } else {
@@ -605,7 +606,8 @@ task('lameco:build_assets', function (): void {
             $dir = '"$HOME/.cache/lameco-corepack/' . $version . '"';
             if (! testLocally($runWithNvm('[ -x ' . $dir . '/node_modules/.bin/corepack ]'))) {
                 writeln('Corepack is not bundled with this Node.js version. Installing Corepack ' . $version . '...');
-                runLocally($runWithNvm('npm install --prefix ' . $dir . ' --no-save --no-audit --no-fund --no-package-lock ' . escapeshellarg('corepack@' . $version)));
+                // The engine check of an npm config with engine-strict would refuse Corepack on Node 25.
+                runLocally($runWithNvm('npm install --no-engine-strict --prefix ' . $dir . ' --no-save --no-audit --no-fund --no-package-lock ' . escapeshellarg('corepack@' . $version)));
             }
             writeln('Enabling Corepack...');
             runLocally($runWithNvm('mkdir -p ' . $dir . '/shims && ' . $dir . '/node_modules/.bin/corepack enable --install-directory ' . $dir . '/shims'));
@@ -1296,14 +1298,12 @@ after('deploy:symlink', 'lameco:remove_stub_release');
 
 before('deploy', 'lameco:verify_deploy_branch');
 
-// Build right after deploy:prepare (after deploy:shared), before composer install and the migrations: the build runs
-// on the machine that runs `dep`, so a build that fails stops the deploy while the database is untouched. Built just
-// before the switch, a failed build left a migrated database under the previous release's code. Not after
-// deploy:update_code: that is before deploy:shared, so a project's own hook on deploy:shared (images:seed_shared)
-// would find the shared dirs missing, and a shared public dir (web/assets) would replace the upload with the old
-// files. The upload stays right before the switch, after the migrations and before lameco:hold:recheck: a shared
-// public dir is live, so uploading earlier would put new assets under the previous release when a later step fails.
-// `dep deploy --start-from` a step after deploy:prepare skips the build but still uploads the local build dir.
+// Build before composer install and the migrations, so a build that fails stops the deploy while the database is
+// untouched. The build runs on the machine that runs `dep` and needs nothing of the release; after deploy:prepare, the
+// deploy lock and the production hold are checked before time goes into a build. The upload stays right before the
+// switch: a shared public dir (web/assets) is live, so uploading earlier would put new assets under the previous
+// release when a later step fails. `dep deploy --start-from` a step after deploy:prepare skips the build but still
+// uploads the local build dir.
 after('deploy:prepare', 'lameco:build_assets');
 
 // before() puts a hook in front of the earlier ones, so registering this first makes the hold check the last step

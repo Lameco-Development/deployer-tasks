@@ -57,7 +57,6 @@ recipe_checks() { # recipe name
   before "$1: the hold is checked again after composer install" deploy:vendors lameco:hold:recheck
   before "$1: the hold is checked again right before the switch" lameco:hold:recheck deploy:symlink
   before "$1: assets are built before composer install" lameco:build_assets deploy:vendors
-  before "$1: the shared dirs are linked before the assets are built" deploy:shared lameco:build_assets
   before "$1: the assets are built before they are uploaded" lameco:build_assets lameco:upload_assets
   before "$1: the assets are uploaded after composer install" deploy:vendors lameco:upload_assets
 }

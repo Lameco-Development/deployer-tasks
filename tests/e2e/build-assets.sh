@@ -12,9 +12,13 @@ trap 'rm -rf "$tmp"' EXIT
 
 export HOME="$tmp/home" NVM_DIR="$tmp/nvm" LOG="$tmp/calls.log"
 mkdir -p "$HOME" "$NVM_DIR" "$tmp/node/bin" "$tmp/app" "$tmp/sys"
-# A PATH with only php and the system tools: a corepack, pnpm or yarn of this machine must not answer.
+# A PATH with only php, the system tools and a corepack that belongs to another Node (as Homebrew's). A pnpm or yarn of
+# this machine must not answer: a login shell adds directories to PATH (/etc/paths.d), its profile takes them off again.
 ln -s "$(command -v php)" "$tmp/sys/php"
+printf '#!/usr/bin/env bash\necho "foreign-corepack $*" >> "$LOG"\n' > "$tmp/sys/corepack"
+chmod +x "$tmp/sys/corepack"
 export PATH="$tmp/sys:/usr/bin:/bin"
+printf 'export PATH="%s"\n' "$PATH" > "$HOME/.bash_profile"
 
 # nvm puts the stub Node's bin in front of PATH, as `nvm use` does. The words in $tmp/mode: bundled gives that Node a
 # corepack; global-pnpm gives it a pnpm that npm installed globally.
@@ -95,8 +99,9 @@ printf '{"packageManager": "pnpm@10.0.0"}\n' > package.json
 # Node 26 without Corepack: installed into its own directory, its pnpm shim builds.
 prepare ""
 check "a Node without Corepack builds with the Corepack this task installs" pass "Installing Corepack 0.36.0"
-logged "Corepack is installed into its own prefix, not globally" "^npm install --prefix .*/\.cache/lameco-corepack/0\.36\.0 "
+logged "Corepack is installed into its own prefix, not globally" "^npm install .*--prefix .*/\.cache/lameco-corepack/0\.36\.0 "
 not_logged "nothing is installed globally" "^npm .*--global"
+not_logged "the Corepack of another Node is left alone" "^foreign-corepack"
 logged "the shims go into that directory" "^own-corepack enable --install-directory .*/lameco-corepack/0\.36\.0/shims"
 logged "the build runs through the shim" "^shim-pnpm run build"
 logged "the .nvmrc comment line is skipped" "^nvm use 26\.13\.1"
@@ -110,7 +115,7 @@ not_logged "the global pnpm is not used" "^global-pnpm"
 # The installed Corepack is reused on the next build.
 printf '' > "$TMP_MODE"; rm -f "$LOG"
 check "a second build reuses the installed Corepack" pass "Building assets"
-not_logged "no second install" "^npm install --prefix"
+not_logged "no second install" "^npm install"
 
 # A Node that bundles Corepack: enabled as before, nothing installed.
 prepare "bundled"

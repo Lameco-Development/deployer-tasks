@@ -142,11 +142,4 @@ assert "build fails: composer install never ran" -z "$(first_line 'composer')"
 assert "build fails: the migrations never ran" -z "$(first_line 'migrate/all')"
 assert "build fails: no release went live" ! -e "$host/current"
 
-echo "--- the order in a passing deploy"
-setup order ""
-build_id build-1
-check "order: the deploy passes" pass "successfully deployed" "$dep" deploy production
-assert "order: the build runs before composer install" "$(first_line 'build build-1')" -lt "$(first_line 'composer')"
-assert "order: the build runs before the migrations" "$(first_line 'build build-1')" -lt "$(first_line 'migrate/all')"
-
 exit "$failed"

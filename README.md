@@ -163,9 +163,9 @@ Builds local assets.
 - Loads Node.js version from `.nvmrc` (its first line that is not empty or a `#` comment).
 - Installs the correct Node.js version using nvm if not already installed.
 - Loads nvm in a non-interactive bash shell and runs each command with `nvm use`, so manual `nvm use` is not required.
-- Enables Corepack if supported by the Node.js version nvm resolved (Node 14.19+, 16.9+, or >16; aliases such as `lts/*` are resolved first). When that Node.js does not bundle Corepack (Node 25 and later), installs the version pinned in `lameco_corepack_version` into `~/.cache/lameco-corepack/<version>` (once) and puts it and its shims in front of `PATH` for this build only; the global Node install is left alone. Corepack 0.36.0 (the version the shared CI workflows pin) declares Node `^22.22.2 || ^24.15.0 || >=26.0.0`, so on Node 25 npm warns.
+- Enables Corepack if supported by the Node.js version nvm resolved (Node 14.19+, 16.9+, or >16; aliases such as `lts/*` are resolved first). When there is no Corepack next to that Node.js (Node 25 and later no longer bundle it), installs the version pinned in `lameco_corepack_version` into `~/.cache/lameco-corepack/<version>` (once) and puts it and its shims in front of `PATH` for this build only; the global Node install is left alone. Corepack 0.36.0 (the version the shared CI workflows pin) declares Node `^22.22.2 || ^24.15.0 || >=26.0.0`, so on Node 25 npm only warns, also with `engine-strict` in the npm configuration.
 - Fails with a clear message when the package manager is not available.
-- Runs right after `deploy:prepare` (so after `deploy:shared`), before `deploy:vendors` and any migrations, so a failed build leaves the database untouched. The upload (`lameco:upload_assets`) stays right before the switch, after the migrations and before `lameco:hold:recheck`, because a shared public dir such as `web/assets` is already live; when the hold check refuses the switch, that shared dir already holds the new assets.
+- Runs right after `deploy:prepare` (so after the deploy lock and the production hold are checked), before `deploy:vendors` and any migrations, so a failed build leaves the database untouched. The upload (`lameco:upload_assets`) stays right before the switch, after the migrations and before `lameco:hold:recheck`, because a shared public dir such as `web/assets` is already live; when the hold check refuses the switch, that shared dir already holds the new assets.
 - `dep deploy --start-from <step>` with a step after `deploy:prepare` skips the build but still uploads, so whatever the local build dir holds goes live: build locally first, or start from `deploy:prepare` or earlier.
 - Installs dependencies and builds assets with the package manager from `packageManager` in `package.json` (yarn, pnpm or npm; yarn without a pin).
 - Appends any flags set in `lameco_assets_build_flags` to the build command (after `--` for npm).
@@ -338,7 +338,7 @@ A rollback ignores the hold and leaves it in place.
 - `lameco:remove_stub_release` runs after `deploy:symlink`
 - `lameco:project_tmpdir` runs before `deploy:vendors`
 - `lameco:db_download`, `lameco:db_credentials`, `lameco:download`, and `lameco:upload` depend on `lameco:load`
-- `lameco:build_assets` runs after `deploy:prepare` (after `deploy:shared`), before `deploy:vendors` and the migrations
+- `lameco:build_assets` runs after `deploy:prepare`, before `deploy:vendors` and the migrations
 - `lameco:upload_assets` runs before `deploy:symlink`, after the migrations, before `lameco:hold:recheck`
 - `lameco:restart_php` and `lameco:restart_supervisor` run after `deploy:symlink`, before `deploy:cleanup`
 - `crontab:sync` and `lameco:update_htpasswd` run after `deploy:success`
