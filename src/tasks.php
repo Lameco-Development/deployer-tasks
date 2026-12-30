@@ -16,6 +16,16 @@ task('lameco:ensure_cron_lock_dir', function (): void {
     run('mkdir -p {{deploy_path}}/tmp');
 });
 
+// Projects on one server share /tmp, where cweagans/composer-patches writes to a fixed path that belongs to the first
+// project that deploys. Resolved with pwd: `~` in deploy_path does not expand in an exported value.
+desc('Point TMPDIR at the tmp directory of the project');
+task('lameco:project_tmpdir', function (): void {
+    $directory = run('mkdir -p {{deploy_path}}/tmp && cd {{deploy_path}}/tmp && pwd');
+    set('env', get('env', []) + [
+        'TMPDIR' => $directory,
+    ]);
+});
+
 // Verify local branch matches deployment branch.
 desc('Verify local branch matches deployment branch');
 task('lameco:verify_deploy_branch', function (): void {
@@ -551,7 +561,8 @@ task('lameco:build_assets', function (): void {
     writeln('Using Node.js version: ' . $nodeVersion);
 
     $nodeVersionArg = escapeshellarg($nodeVersion);
-    $nvmInit = 'export NVM_DIR="${NVM_DIR:-$HOME/.nvm}" && [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"';
+    // Deployer 7 also exports the host's `env` in runLocally(): its TMPDIR does not exist on this machine.
+    $nvmInit = 'export TMPDIR=' . escapeshellarg(sys_get_temp_dir()) . ' && export NVM_DIR="${NVM_DIR:-$HOME/.nvm}" && [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"';
     $runWithNvm = function (string $command) use ($nvmInit, $nodeVersionArg): string {
         $fullCommand = $nvmInit . ' && nvm use ' . $nodeVersionArg . ' >/dev/null && ' . $command;
         return 'bash -lc ' . escapeshellarg($fullCommand);
@@ -1243,6 +1254,7 @@ task('lameco:rollback', function (): void {
 });
 
 before('deploy:setup', 'lameco:prepare_current');
+before('deploy:vendors', 'lameco:project_tmpdir');
 // First after the switch: the release is live from here, even when a later step fails.
 after('deploy:symlink', 'lameco:journal:published');
 after('deploy:symlink', 'lameco:remove_stub_release');
