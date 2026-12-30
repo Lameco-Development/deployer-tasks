@@ -259,6 +259,19 @@ Ruimt de stub-release van `lameco:prepare_current` op.
 
 ---
 
+### TMPDIR for Composer
+
+Gives every remote Composer command its own temp directory, `{{deploy_path}}/tmp`. This is not a task: `bin/composer` carries it.
+
+- On a server where several projects share `/tmp`, a tool that writes to a fixed path there (cweagans/composer-patches 2 uses `composer-patches` in the system temp directory) works for the first project that deploys and fails with "Permission denied" for the others.
+- Applies wherever `{{bin/composer}}` is used: `deploy:vendors`, also with `--start-from deploy:vendors` or `invoke()`, a project's own hooks, and the scripts and plugins Composer runs. Other remote commands and local commands are not affected, except `runLocally('{{bin/composer}} ...')`: that gets the host's path.
+- Deployer still looks Composer up itself. The first use on a host creates the directory when it does not exist and resolves its absolute path there. The cron lock files live in the same directory, so nothing in it is removed.
+- A `TMPDIR` the project sets in `env` wins. The project creates that directory itself, unless it is `{{deploy_path}}/tmp`. Deployer applies `env` to every remote command, and Deployer 7 to `runLocally()` too. Without one there, a `TMPDIR` passed to a single command (`run('{{bin/composer}} ...', env: [...])`) does not win: set it in `env`, or turn this off with `lameco_project_tmpdir`.
+- A project that redefines `deploy:vendors` keeps this as long as it runs `{{bin/composer}}`. A project that sets its own `bin/composer` after the `require`, or on a host (`host(...)->set('bin/composer', ...)`), replaces it and gets no `TMPDIR`, unless it sets one in `env`.
+- To turn it off, add to the project's `deploy.php`: `set('lameco_project_tmpdir', false);`
+
+---
+
 ### Journal, rollback and production hold
 
 Three small pieces for when a deploy turns out bad, the same for every project type (Craft CMS, Symfony, Kunstmaan, Laravel). None of them decides whether going back is safe: CI and the staging check come before `main`, and the human running a rollback decides.
@@ -314,6 +327,7 @@ A rollback ignores the hold and leaves it in place.
 - `lameco_php_config`: PHP-FPM systemd service name (default: `php-fpm-{{http_user}}.service`)
 - `lameco_restart_supervisor`: Enable/disable supervisor restart (default: true)
 - `lameco_supervisor_configs`: Supervisor config files (default: `[get('http_user') . '.conf']`)
+- `lameco_project_tmpdir`: Run Composer with `TMPDIR` set to `{{deploy_path}}/tmp` (default: true)
 - `lameco_stub_release`: Map onder `releases/` voor de stub-release van `lameco:prepare_current` (standaard: `stub`)
 - `http_user`: User running PHP-FPM or supervisor
 
