@@ -117,6 +117,14 @@ printf '' > "$TMP_MODE"; rm -f "$LOG"
 check "a second build reuses the installed Corepack" pass "Building assets"
 not_logged "no second install" "^npm install"
 
+# A login profile that prints: the checks still see the installed Node, its Corepack and the package manager.
+echo 'echo welcome' >> "$HOME/.bash_profile"
+prepare "bundled"
+check "a login profile that prints does not break the checks" pass "Building assets"
+logged "the bundled Corepack is still found" "^bundled-corepack enable$"
+not_logged "the installed Node is not installed again" "^nvm install"
+sed -i.bak '/echo welcome/d' "$HOME/.bash_profile"
+
 # A Node that bundles Corepack: enabled as before, nothing installed.
 prepare "bundled"
 check "a Node with Corepack enables it" pass "Enabling Corepack"

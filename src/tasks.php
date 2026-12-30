@@ -570,10 +570,12 @@ task('lameco:build_assets', function (): void {
         $fullCommand = $nvmInit . ' && nvm use ' . $nodeVersionArg . ' >/dev/null && ' . $path . $command;
         return 'bash -lc ' . escapeshellarg($fullCommand);
     };
+    // testLocally() compares all of stdout, and a login shell's profile can print there.
+    $check = static fn (string $command): bool => testLocally($command . ' >/dev/null');
 
     writeln('Checking if Node.js version is already installed...');
 
-    $nodeIsInstalled = testLocally('bash -lc ' . escapeshellarg(
+    $nodeIsInstalled = $check('bash -lc ' . escapeshellarg(
         $nvmInit . ' && [ "$(nvm version ' . $nodeVersionArg . ')" != "N/A" ]'
     ));
 
@@ -592,7 +594,7 @@ task('lameco:build_assets', function (): void {
 
     if ($supportsCorepack) {
         // Next to the active node, not anywhere on PATH: a Corepack of another Node (Homebrew's) would put its shims there.
-        if (testLocally($runWithNvm('[ -x "$(dirname "$(command -v node)")/corepack" ]'))) {
+        if ($check($runWithNvm('[ -x "$(dirname "$(command -v node)")/corepack" ]'))) {
             writeln('Enabling Corepack...');
             runLocally($runWithNvm('corepack enable'));
         } else {
@@ -604,7 +606,7 @@ task('lameco:build_assets', function (): void {
                 throw new \RuntimeException('lameco_corepack_version "' . $version . '" is not a version.');
             }
             $dir = '"$HOME/.cache/lameco-corepack/' . $version . '"';
-            if (! testLocally($runWithNvm('[ -x ' . $dir . '/node_modules/.bin/corepack ]'))) {
+            if (! $check($runWithNvm('[ -x ' . $dir . '/node_modules/.bin/corepack ]'))) {
                 writeln('Corepack is not bundled with this Node.js version. Installing Corepack ' . $version . '...');
                 // The engine check of an npm config with engine-strict would refuse Corepack on Node 25.
                 runLocally($runWithNvm('npm install --no-engine-strict --prefix ' . $dir . ' --no-save --no-audit --no-fund --no-package-lock ' . escapeshellarg('corepack@' . $version)));
@@ -619,7 +621,7 @@ task('lameco:build_assets', function (): void {
     writeln('Using package manager: ' . $packageManager);
 
     // Fail with a clear message instead of "command not found" halfway through the install.
-    if (! testLocally($runWithNvm('command -v ' . escapeshellarg($packageManager) . ' >/dev/null'))) {
+    if (! $check($runWithNvm('command -v ' . escapeshellarg($packageManager)))) {
         throw new \RuntimeException(
             $packageManager . ' is not available under Node.js ' . $resolvedNodeVersion
             . ' (Corepack enabled: ' . ($supportsCorepack ? 'yes' : 'no') . ').'
