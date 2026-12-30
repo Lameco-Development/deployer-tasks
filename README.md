@@ -30,7 +30,7 @@ Loads project configuration for use in custom tasks.
 - Sets `lameco_project_type`, `lameco_dump_dir`, and `lameco_public_dir` accordingly.
 - These variables are used in default directory settings and can be overridden in your `deploy.php`.
 - Adds shared directories per project type: `{{lameco_public_dir}}/uploads` for Kunstmaan and Craft CMS, plus `translations` for Craft CMS.
-- Formie uploads are not shared from the webroot: Craft CMS projects keep them in `@storage/formie-uploads`, inside `storage`, which Deployer's `recipe/craftcms.php` already shares.
+- Formie uploads are not shared from the webroot: Craft CMS projects keep them in `@storage/formie-uploads`, inside `storage`, which Deployer's `recipe/craftcms.php` already shares. Before updating from 2.5.2 or older, a project that still stores them in `@webroot/formie-uploads` must move the files and point its Craft filesystem at the new path.
 
 ---
 
