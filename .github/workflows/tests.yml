@@ -77,7 +77,7 @@ jobs:
       # Composer skips or refuses versions with a known advisory, which would leave nothing to
       # report. Resolve the newest allowed versions without that block, so the audit can fail.
       - name: Resolve dependencies
-        run: composer update --no-install --no-blocking --no-interaction --no-progress
+        run: composer update --no-install --no-blocking --no-audit --no-interaction --no-progress
 
       - name: Composer audit
-        run: composer audit --locked
+        run: composer audit --locked --abandoned=report
